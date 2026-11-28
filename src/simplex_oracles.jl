@@ -188,6 +188,24 @@ end
 function compute_inface_extreme_point(
     lmo::ProbabilitySimplexLMO{T},
     direction,
+    x::AbstractVector;
+    kwargs...,
+) where {T}
+    min_idx = -1
+    min_val = convert(float(eltype(direction)), Inf)
+    for idx in eachindex(IndexLinear(), x, direction)
+        val = direction[idx]
+        if x[idx] > 0 && val < min_val
+            min_idx = idx
+            min_val = val
+        end
+    end
+    return ScaledHotVector(lmo.right_side, min_idx, length(direction))
+end
+
+function compute_inface_extreme_point(
+    lmo::ProbabilitySimplexLMO{T},
+    direction,
     x::SparseArrays.AbstractSparseVector;
     kwargs...,
 ) where {T}

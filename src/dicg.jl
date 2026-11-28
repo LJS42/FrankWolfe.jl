@@ -589,6 +589,317 @@ function blended_decomposition_invariant_conditional_gradient(
 end
 
 """
+    secant_conjugate_decomposition_invariant_conditional_gradient(f, grad!, lmo, x0; safeguard=true, kwargs...)
+
+Run Secant-Conjugate Decomposition-Invariant Conditional Gradient (SC-DICG)
+from the feasible point `x0`. The LMO
+must support the [decomposition-invariant interface](@ref is_decomposition_invariant_oracle).
+Each iteration checks the global Frank–Wolfe gap. With `safeguard=true`, it
+tries a global pairwise step and falls back to an in-face pairwise or
+Frank–Wolfe step when needed.
+
+In safeguarded mode, a secant correction must preserve objective decrease and whether the step
+reaches the line-search bound. An in-face correction must also admit feasible
+steps in both directions. A step at the bound restarts the secant history.
+
+With `safeguard=false`, the positive-curvature secant correction is applied
+directly to the global pairwise direction before line search. Every update
+refreshes the secant history, including steps at the feasible bound. For a
+smooth convex objective, the default line search minimizes along the feasible
+segment by checking its endpoints and bisecting the directional derivative
+to numerical precision.
+
+Returns `(x, v, primal, dual_gap, status, traj_data)`. If the selected direction
+cannot produce a valid nonzero step, returns the current iterate with
+`STATUS_SUBOPTIMAL`.
+
+$COMMON_ARGS
+
+Use `epsilon` for the gap tolerance, `max_iteration` for the step limit, and
+`timeout` for the time limit in seconds. Safeguarded mode defaults to `Secant()`.
+Set `line_search` to use another search in either mode. The optional
+`linesearch_workspace` is used for base steps with the selected line search.
+Safeguarded corrections use a separate workspace. Set `trajectory=true` to record into `traj_data`.
+A `callback(state, a, s)` can stop the algorithm before an update by returning
+`false`. The optional `gradient` provides storage for the current gradient.
+"""
+function secant_conjugate_decomposition_invariant_conditional_gradient(
+    f,
+    grad!,
+    lmo,
+    x0;
+    safeguard::Bool=true,
+    line_search::Union{Nothing,LineSearchMethod}=safeguard ? Secant() : nothing,
+    epsilon=1e-7,
+    max_iteration=10000,
+    timeout=Inf,
+    memory_mode::MemoryEmphasis=InplaceEmphasis(),
+    gradient=nothing,
+    callback=nothing,
+    trajectory=false,
+    traj_data=[],
+    linesearch_workspace=nothing,
+)
+    if !is_decomposition_invariant_oracle(lmo)
+        throw(ArgumentError("The LMO must support the decomposition-invariant interface"))
+    end
+    if trajectory
+        callback = make_trajectory_callback(callback, traj_data)
+    end
+
+    x = collect(x0)
+    if eltype(x) <: Integer
+        x = float.(x)
+    end
+    x_trial = similar(x)
+    gradient = gradient === nothing ? copy(x) : gradient
+    gradient_next = similar(gradient)
+    grad!(gradient, x)
+
+    # FrankWolfe line searches use x - gamma * d, so d stores the
+    # negative of the search direction. u stores the actual displacement.
+    d = similar(x)
+    d_sc = similar(x)
+    u = similar(x)
+    y = similar(gradient)
+    restart = true
+    curvature = zero(dot(x, gradient))
+
+    workspace = linesearch_workspace
+    if line_search !== nothing && workspace === nothing
+        workspace = build_linesearch_workspace(line_search, x, gradient)
+    end
+    correction_workspace = safeguard && line_search !== nothing ?
+                           build_linesearch_workspace(line_search, x, gradient) : nothing
+    primal = f(x)
+    t = 0
+    time_start = time_ns()
+
+    function bisect_step(direction, gamma_max)
+        left, right = zero(gamma_max), gamma_max
+        if dot(gradient, direction) <= 0
+            return left
+        end
+        point = muladd_memory_mode(memory_mode, x_trial, x, right, direction)
+        grad!(gradient_next, point)
+        if dot(gradient_next, direction) >= 0
+            return right
+        end
+
+        # The derivative along x - gamma * direction has opposite sign
+        # to the dot product below. Maintain a bracket around its zero.
+        for _ in 1:(precision(float(gamma_max)) + 8)
+            gamma = left + (right - left) / 2
+            if gamma == left || gamma == right
+                break
+            end
+            point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
+            grad!(gradient_next, point)
+            slope = dot(gradient_next, direction)
+            if iszero(slope)
+                return gamma
+            elseif slope > 0
+                left = gamma
+            else
+                right = gamma
+            end
+        end
+        return left + (right - left) / 2
+    end
+
+    function trial_step(direction, gamma_max, workspace)
+        if !(gamma_max > 0) || (safeguard && !(dot(gradient, direction) > 0))
+            return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
+        end
+        gamma = if line_search === nothing
+            bisect_step(direction, gamma_max)
+        else
+            perform_line_search(
+                line_search,
+                t + 1,
+                f,
+                grad!,
+                gradient,
+                x,
+                direction,
+                gamma_max,
+                workspace,
+                memory_mode,
+            )
+        end
+        if !(isfinite(gamma) && 0 < gamma <= gamma_max)
+            return (gamma=gamma, primal=primal, truncated=false, invalid=true)
+        end
+        point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
+        value = f(point)
+        return (
+            gamma=gamma,
+            primal=value,
+            truncated=gamma ≈ gamma_max,
+            invalid=!isfinite(value) || (safeguard && value > primal) || point == x,
+        )
+    end
+
+    local s, gap, status
+    while true
+        s = compute_extreme_point(lmo, gradient)
+        d = muladd_memory_mode(memory_mode, d, x, s)
+        gap = dot(gradient, d)
+        elapsed = (time_ns() - time_start) / 1e9
+        status = if gap <= epsilon
+            STATUS_OPTIMAL
+        elseif elapsed >= timeout
+            STATUS_TIMEOUT
+        elseif t >= max_iteration
+            STATUS_MAXITER
+        else
+            STATUS_RUNNING
+        end
+        if status !== STATUS_RUNNING
+            break
+        end
+
+        a = compute_inface_extreme_point(lmo, NegatingArray(gradient), x; lazy=false)
+        d = muladd_memory_mode(memory_mode, d, a, s)
+        mode = :global
+        if !safeguard && curvature > 0
+            beta = dot(d, y) / curvature
+            @memory_mode(memory_mode, d = d - beta * u)
+        end
+        gamma_max = if !all(isfinite, d)
+            zero(gap)
+        elseif safeguard
+            dicg_maximum_step(lmo, d, x)
+        else
+            _uncapped_dicg_maximum_step(lmo, d, x, d_sc, memory_mode)
+        end
+        step = trial_step(d, gamma_max, workspace)
+
+        if safeguard && (step.truncated || step.invalid)
+            w = compute_inface_extreme_point(lmo, gradient, x; lazy=false)
+            d = muladd_memory_mode(memory_mode, d, a, w)
+            mode = :inface
+            step = trial_step(d, dicg_maximum_step(lmo, d, x), workspace)
+
+            if step.invalid || (!step.truncated && dot(gradient, d) < gap)
+                d = muladd_memory_mode(memory_mode, d, x, s)
+                mode = :fw
+                step = trial_step(d, one(gap), workspace)
+            end
+        end
+
+        if step.invalid
+            status = STATUS_SUBOPTIMAL
+            break
+        end
+
+        if safeguard && !restart && mode !== :fw && curvature > 0
+            beta = dot(d, y) / curvature
+            @memory_mode(memory_mode, d_sc = d - beta * u)
+            if all(isfinite, d_sc)
+                gamma_max = dicg_maximum_step(lmo, d_sc, x)
+                # With a positive forward bound, a positive reverse bound
+                # ensures the line stays in the current face locally.
+                if mode !== :inface || dicg_maximum_step(lmo, -d_sc, x) > 0
+                    corrected = trial_step(d_sc, gamma_max, correction_workspace)
+                    if !corrected.invalid &&
+                       corrected.primal <= step.primal &&
+                       corrected.truncated == step.truncated
+                        d, d_sc = d_sc, d
+                        step = corrected
+                    end
+                end
+            end
+        end
+
+        t += 1
+        if callback !== nothing
+            step_type = mode === :fw ? ST_REGULAR : (step.truncated ? ST_DROP : ST_PAIRWISE)
+            state = CallbackState(
+                t,
+                primal,
+                primal - gap,
+                gap,
+                elapsed,
+                x,
+                s,
+                d,
+                step.gamma,
+                f,
+                grad!,
+                lmo,
+                gradient,
+                step_type,
+            )
+            if callback(state, a, s) === false
+                status = STATUS_INTERRUPTED
+                break
+            end
+        end
+
+        x_next = muladd_memory_mode(memory_mode, x_trial, x, step.gamma, d)
+        grad!(gradient_next, x_next)
+        restart = safeguard && step.truncated
+        if !restart
+            u = muladd_memory_mode(memory_mode, u, x_next, x)
+            y = muladd_memory_mode(memory_mode, y, gradient_next, gradient)
+            curvature = dot(u, y)
+        end
+        old_x = x
+        x = x_next
+        x_trial = old_x
+        copyto!(gradient, gradient_next)
+        primal = step.primal
+    end
+
+    if callback !== nothing
+        elapsed = (time_ns() - time_start) / 1e9
+        state = CallbackState(
+            t,
+            primal,
+            primal - gap,
+            gap,
+            elapsed,
+            x,
+            s,
+            nothing,
+            zero(gap),
+            f,
+            grad!,
+            lmo,
+            gradient,
+            ST_LAST,
+        )
+        callback(state, nothing, s)
+    end
+    return (x=x, v=s, primal=primal, dual_gap=gap, status=status, traj_data=traj_data)
+end
+
+function _uncapped_dicg_maximum_step(lmo, direction, x, scaled_direction, memory_mode)
+    bound = dicg_maximum_step(lmo, direction, x)
+    if bound != 1 || all(iszero, direction)
+        return bound
+    end
+
+    # Some DICG oracles cap the bound at one. Scale the ray until the
+    # boundary is visible within that cap, then undo the scaling.
+    scale = one(float(bound))
+    while bound == 1
+        next_scale = 2 * scale
+        if !isfinite(next_scale)
+            break
+        end
+        @memory_mode(memory_mode, scaled_direction = next_scale * direction)
+        if !all(isfinite, scaled_direction)
+            break
+        end
+        bound = dicg_maximum_step(lmo, scaled_direction, x)
+        scale = next_scale
+    end
+    return bound * scale
+end
+
+"""
 Search for both lazified FW vertex and in-face vetex in strong version.
 Otherwise, only search for the lazified FW vertex.
 """

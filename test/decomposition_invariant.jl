@@ -477,4 +477,114 @@ end
     end
 end
 
+@testset "SC-DICG" begin
+    lmo = FrankWolfe.ZeroOneHypercubeLMO()
+
+    @testset "Unguarded feasible bound" begin
+        x = [0.5, 0.5]
+        d = [0.1, 0.2]
+        @test FrankWolfe.dicg_maximum_step(lmo, d, x) == 1
+        @test FrankWolfe._uncapped_dicg_maximum_step(
+            lmo, d, x, similar(d), FrankWolfe.InplaceEmphasis(),
+        ) ≈ 2.5
+    end
+
+    @testset "Secant correction" begin
+        weights = [1.0, 3.0]
+        target = [0.6, 0.7]
+        f(x) = sum(weights .* abs2.(x .- target)) / 2
+        grad!(g, x) = g .= weights .* (x .- target)
+        for memory_mode in (FrankWolfe.InplaceEmphasis(), FrankWolfe.OutplaceEmphasis()),
+            safeguard in (true, false)
+
+            x0 = [0.4, 0.4]
+            directions = Vector{Float64}[]
+            function callback(state, a, s)
+                if state.step_type != FrankWolfe.ST_LAST
+                    push!(directions, copy(state.d))
+                end
+                return true
+            end
+            result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                f,
+                grad!,
+                lmo,
+                x0;
+                safeguard=safeguard,
+                max_iteration=2,
+                memory_mode=memory_mode,
+                callback=callback,
+            )
+            @test result.status == FrankWolfe.STATUS_OPTIMAL
+            @test result.x ≈ target
+            @test result.dual_gap <= 1e-7
+            @test length(directions) == 2
+            @test dot(directions[2], weights .* directions[1]) ≈ 0 atol = 1e-12
+            @test x0 == [0.4, 0.4]
+        end
+    end
+
+    @testset "In-face drop followed by a pairwise step" begin
+        target = [0.2, 1.5]
+        f(x) = sum(abs2, x - target) / 2
+        grad!(g, x) = g .= x .- target
+        types = FrankWolfe.StepType[]
+        function callback(state, a, s)
+            push!(types, state.step_type)
+            @test all(x -> 0 <= x <= 1, state.x)
+            return true
+        end
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, [0.0, 0.5]; callback=callback,
+        )
+        @test result.status == FrankWolfe.STATUS_OPTIMAL
+        @test result.x ≈ [0.2, 1.0]
+        @test types == [FrankWolfe.ST_DROP, FrankWolfe.ST_PAIRWISE, FrankWolfe.ST_LAST]
+
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, [0, 0]; line_search=FrankWolfe.FixedStep(0.0),
+        )
+        @test result.status == FrankWolfe.STATUS_SUBOPTIMAL
+        @test result.x == [0, 0]
+        @test result.dual_gap > 0
+
+        # The unguarded global step hits the upper face. Its secant history
+        # then produces a direction pointing out of that face.
+        unguarded = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, [0.0, 0.5]; safeguard=false,
+        )
+        @test unguarded.status == FrankWolfe.STATUS_SUBOPTIMAL
+        @test unguarded.x ≈ [0.5, 1.0]
+        @test unguarded.dual_gap > 0
+    end
+
+    @testset "FW-gap safeguard for an interior in-face step" begin
+        target = [1.0, 0.6]
+        f(x) = sum(abs2, x - target) / 2
+        grad!(g, x) = g .= x .- target
+        x0 = [0.0, 0.5]
+        types = FrankWolfe.StepType[]
+        callback(state, a, s) = push!(types, state.step_type)
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, x0; max_iteration=1, callback=callback,
+        )
+        @test result.status == FrankWolfe.STATUS_MAXITER
+        @test types == [FrankWolfe.ST_REGULAR, FrankWolfe.ST_LAST]
+        @test result.x ≈ [0.84, 0.92]
+        @test result.dual_gap ≈ dot(result.x - target, result.x - result.v)
+    end
+
+    @testset "Probability simplex" begin
+        target = [0.4, 0.6]
+        f(x) = sum(abs2, x - target) / 2
+        grad!(g, x) = g .= x .- target
+        simplex = FrankWolfe.ProbabilitySimplexLMO(1.0)
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, simplex, [1.0, 0.0],
+        )
+        @test result.status == FrankWolfe.STATUS_OPTIMAL
+        @test result.x ≈ target
+    end
+end
+
 end # module
