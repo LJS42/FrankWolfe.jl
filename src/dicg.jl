@@ -601,8 +601,7 @@ Frank–Wolfe step when needed.
 Both modes try the base step first. An interior pairwise step may receive a
 secant correction when the curvature is reliable. The corrected step must
 stay below the feasible bound and decrease the objective by at least as much
-as the base step. An in-face correction must also admit a feasible step in
-the reverse direction. A truncated step clears the secant history.
+as the base step. A truncated step clears the secant history.
 
 Returns `(x, v, primal, dual_gap, status, traj_data)`. If the selected direction
 cannot produce a valid nonzero step, returns the current iterate with
@@ -793,8 +792,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
             if isfinite(curvature) && curvature > curvature_threshold
                 beta = dot(d, y) / curvature
                 @memory_mode(memory_mode, d_sc = d - beta * u)
-                if all(isfinite, d_sc) && dot(gradient, d_sc) > 0 &&
-                   (mode !== :inface || feasible_bound(-d_sc) > 0)
+                if all(isfinite, d_sc) && dot(gradient, d_sc) > 0
                     corrected = trial_step(d_sc, correction_workspace)
                     if !corrected.invalid && !corrected.truncated && corrected.primal <= step.primal
                         d, d_sc = d_sc, d
