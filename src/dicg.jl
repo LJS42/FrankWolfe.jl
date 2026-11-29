@@ -598,16 +598,11 @@ Each iteration checks the global Frank–Wolfe gap. With `safeguard=true`, it
 tries a global pairwise step and falls back to an in-face pairwise or
 Frank–Wolfe step when needed.
 
-In safeguarded mode, a secant correction must preserve objective decrease and whether the step
-reaches the line-search bound. An in-face correction must also admit feasible
-steps in both directions. A step at the bound restarts the secant history.
-
-With `safeguard=false`, the positive-curvature secant correction is applied
-directly to the global pairwise direction before line search. Every update
-refreshes the secant history, including steps at the feasible bound. For a
-smooth convex objective, the default line search minimizes along the feasible
-segment by checking its endpoints and bisecting the directional derivative
-to numerical precision.
+Both modes try the base step first. An interior pairwise step may receive a
+secant correction when the curvature is reliable. The corrected step must
+stay below the feasible bound and decrease the objective by at least as much
+as the base step. An in-face correction must also admit a feasible step in
+the reverse direction. A truncated step clears the secant history.
 
 Returns `(x, v, primal, dual_gap, status, traj_data)`. If the selected direction
 cannot produce a valid nonzero step, returns the current iterate with
@@ -616,10 +611,10 @@ cannot produce a valid nonzero step, returns the current iterate with
 $COMMON_ARGS
 
 Use `epsilon` for the gap tolerance, `max_iteration` for the step limit, and
-`timeout` for the time limit in seconds. Safeguarded mode defaults to `Secant()`.
-Set `line_search` to use another search in either mode. The optional
-`linesearch_workspace` is used for base steps with the selected line search.
-Safeguarded corrections use a separate workspace. Set `trajectory=true` to record into `traj_data`.
+`timeout` for the time limit in seconds. Both modes default to `Secant()`.
+Pass `line_search=nothing` to bisect the directional derivative for a smooth
+convex objective. The optional `linesearch_workspace` is used for base steps.
+Corrections use a separate workspace. Set `trajectory=true` to record into `traj_data`.
 A `callback(state, a, s)` can stop the algorithm before an update by returning
 `false`. The optional `gradient` provides storage for the current gradient.
 """
@@ -629,7 +624,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     lmo,
     x0;
     safeguard::Bool=true,
-    line_search::Union{Nothing,LineSearchMethod}=safeguard ? Secant() : nothing,
+    line_search::Union{Nothing,LineSearchMethod}=Secant(),
     epsilon=1e-7,
     max_iteration=10000,
     timeout=Inf,
@@ -660,17 +655,17 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     # negative of the search direction. u stores the actual displacement.
     d = similar(x)
     d_sc = similar(x)
+    scaled_direction = similar(x)
     u = similar(x)
     y = similar(gradient)
-    restart = true
-    curvature = zero(dot(x, gradient))
+    has_history = false
 
     workspace = linesearch_workspace
     if line_search !== nothing && workspace === nothing
         workspace = build_linesearch_workspace(line_search, x, gradient)
     end
-    correction_workspace = safeguard && line_search !== nothing ?
-                           build_linesearch_workspace(line_search, x, gradient) : nothing
+    correction_workspace =
+        line_search === nothing ? nothing : build_linesearch_workspace(line_search, x, gradient)
     primal = f(x)
     t = 0
     time_start = time_ns()
@@ -707,8 +702,15 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         return left + (right - left) / 2
     end
 
-    function trial_step(direction, gamma_max, workspace)
-        if !(gamma_max > 0) || (safeguard && !(dot(gradient, direction) > 0))
+    feasible_bound(direction) =
+        _uncapped_dicg_maximum_step(lmo, direction, x, scaled_direction, memory_mode)
+
+    function trial_step(direction, workspace; fw_step=false)
+        if !all(isfinite, direction) || all(iszero, direction)
+            return (gamma=zero(eltype(x)), primal=primal, truncated=false, invalid=true)
+        end
+        gamma_max = fw_step ? one(eltype(x)) : feasible_bound(direction)
+        if !(isfinite(gamma_max) && gamma_max > 0)
             return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
         end
         gamma = if line_search === nothing
@@ -732,11 +734,12 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         end
         point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
         value = f(point)
+        truncated = gamma ≈ gamma_max && (!fw_step || gamma ≈ feasible_bound(direction))
         return (
             gamma=gamma,
             primal=value,
-            truncated=gamma ≈ gamma_max,
-            invalid=!isfinite(value) || (safeguard && value > primal) || point == x,
+            truncated=truncated,
+            invalid=!isfinite(value) || value > primal || point == x,
         )
     end
 
@@ -762,29 +765,18 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         a = compute_inface_extreme_point(lmo, NegatingArray(gradient), x; lazy=false)
         d = muladd_memory_mode(memory_mode, d, a, s)
         mode = :global
-        if !safeguard && curvature > 0
-            beta = dot(d, y) / curvature
-            @memory_mode(memory_mode, d = d - beta * u)
-        end
-        gamma_max = if !all(isfinite, d)
-            zero(gap)
-        elseif safeguard
-            dicg_maximum_step(lmo, d, x)
-        else
-            _uncapped_dicg_maximum_step(lmo, d, x, d_sc, memory_mode)
-        end
-        step = trial_step(d, gamma_max, workspace)
+        step = trial_step(d, workspace)
 
         if safeguard && (step.truncated || step.invalid)
             w = compute_inface_extreme_point(lmo, gradient, x; lazy=false)
             d = muladd_memory_mode(memory_mode, d, a, w)
             mode = :inface
-            step = trial_step(d, dicg_maximum_step(lmo, d, x), workspace)
+            step = trial_step(d, workspace)
 
             if step.invalid || (!step.truncated && dot(gradient, d) < gap)
                 d = muladd_memory_mode(memory_mode, d, x, s)
                 mode = :fw
-                step = trial_step(d, one(gap), workspace)
+                step = trial_step(d, workspace; fw_step=true)
             end
         end
 
@@ -793,18 +785,18 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
             break
         end
 
-        if safeguard && !restart && mode !== :fw && curvature > 0
-            beta = dot(d, y) / curvature
-            @memory_mode(memory_mode, d_sc = d - beta * u)
-            if all(isfinite, d_sc)
-                gamma_max = dicg_maximum_step(lmo, d_sc, x)
-                # With a positive forward bound, a positive reverse bound
-                # ensures the line stays in the current face locally.
-                if mode !== :inface || dicg_maximum_step(lmo, -d_sc, x) > 0
-                    corrected = trial_step(d_sc, gamma_max, correction_workspace)
-                    if !corrected.invalid &&
-                       corrected.primal <= step.primal &&
-                       corrected.truncated == step.truncated
+        if has_history && !step.truncated && mode !== :fw
+            curvature = dot(u, y)
+            # Reject a positive dot product that is too small relative to
+            # the vectors that produced it.
+            curvature_threshold = sqrt(eps(float(one(curvature)))) * norm(u) * norm(y)
+            if isfinite(curvature) && curvature > curvature_threshold
+                beta = dot(d, y) / curvature
+                @memory_mode(memory_mode, d_sc = d - beta * u)
+                if all(isfinite, d_sc) && dot(gradient, d_sc) > 0 &&
+                   (mode !== :inface || feasible_bound(-d_sc) > 0)
+                    corrected = trial_step(d_sc, correction_workspace)
+                    if !corrected.invalid && !corrected.truncated && corrected.primal <= step.primal
                         d, d_sc = d_sc, d
                         step = corrected
                     end
@@ -839,11 +831,10 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
 
         x_next = muladd_memory_mode(memory_mode, x_trial, x, step.gamma, d)
         grad!(gradient_next, x_next)
-        restart = safeguard && step.truncated
-        if !restart
+        has_history = !step.truncated
+        if has_history
             u = muladd_memory_mode(memory_mode, u, x_next, x)
             y = muladd_memory_mode(memory_mode, y, gradient_next, gradient)
-            curvature = dot(u, y)
         end
         old_x = x
         x = x_next
@@ -873,6 +864,26 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         callback(state, nothing, s)
     end
     return (x=x, v=s, primal=primal, dual_gap=gap, status=status, traj_data=traj_data)
+end
+
+function _uncapped_dicg_maximum_step(
+    ::Union{BirkhoffPolytopeLMO,ZeroOneHypercubeLMO},
+    direction,
+    x,
+    scaled_direction,
+    memory_mode,
+)
+    T = float(promote_type(eltype(x), eltype(direction)))
+    bound = T(Inf)
+    for idx in eachindex(x, direction)
+        di = direction[idx]
+        if di > 0
+            bound = min(bound, x[idx] / di)
+        elseif di < 0
+            bound = min(bound, (one(T) - x[idx]) / -di)
+        end
+    end
+    return max(zero(T), bound)
 end
 
 function _uncapped_dicg_maximum_step(lmo, direction, x, scaled_direction, memory_mode)

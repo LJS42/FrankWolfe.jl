@@ -480,13 +480,17 @@ end
 @testset "SC-DICG" begin
     lmo = FrankWolfe.ZeroOneHypercubeLMO()
 
-    @testset "Unguarded feasible bound" begin
+    @testset "True feasible bound" begin
         x = [0.5, 0.5]
         d = [0.1, 0.2]
         @test FrankWolfe.dicg_maximum_step(lmo, d, x) == 1
         @test FrankWolfe._uncapped_dicg_maximum_step(
             lmo, d, x, similar(d), FrankWolfe.InplaceEmphasis(),
         ) ≈ 2.5
+        near_boundary = [1 - 1e-10, 0.5]
+        @test FrankWolfe._uncapped_dicg_maximum_step(
+            lmo, [-1.0, 0.0], near_boundary, similar(d), FrankWolfe.InplaceEmphasis(),
+        ) == 1 - near_boundary[1]
     end
 
     @testset "Secant correction" begin
@@ -548,14 +552,52 @@ end
         @test result.x == [0, 0]
         @test result.dual_gap > 0
 
-        # The unguarded global step hits the upper face. Its secant history
-        # then produces a direction pointing out of that face.
+        # The unguarded global step hits the upper face and clears the history.
         unguarded = secant_conjugate_decomposition_invariant_conditional_gradient(
             f, grad!, lmo, [0.0, 0.5]; safeguard=false,
         )
-        @test unguarded.status == FrankWolfe.STATUS_SUBOPTIMAL
-        @test unguarded.x ≈ [0.5, 1.0]
-        @test unguarded.dual_gap > 0
+        @test unguarded.status == FrankWolfe.STATUS_OPTIMAL
+        @test unguarded.x ≈ [0.2, 1.0]
+        @test unguarded.dual_gap <= 1e-7
+    end
+
+    @testset "Truncated base step uses the standard direction" begin
+        target = [0.4, 1.2]
+        weights = [1.0, 2.0]
+        f(x) = sum(weights .* abs2.(x .- target)) / 2
+        grad!(g, x) = g .= weights .* (x .- target)
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, [0.2, 0.2]; safeguard=false, max_iteration=2,
+        )
+        # The corrected direction would instead hit the bound at [0.8, 1.0].
+        @test result.x ≈ [13 / 15, 1.0]
+    end
+
+    @testset "Reject a truncated correction to an interior base step" begin
+        target = [0.2, 1.2]
+        weights = [2.0, 1.0]
+        f(x) = sum(weights .* abs2.(x .- target)) / 2
+        grad!(g, x) = g .= weights .* (x .- target)
+        for safeguard in (true, false)
+            result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                f, grad!, lmo, [0.1, 0.1]; safeguard=safeguard, max_iteration=2,
+            )
+            @test result.x ≈ [4 / 45, 44 / 45]
+        end
+    end
+
+    @testset "Reject an uphill line-search step in either mode" begin
+        target = [0.41, 0.42]
+        x0 = [0.4, 0.4]
+        f(x) = sum(abs2, x - target) / 2
+        grad!(g, x) = g .= x .- target
+        for safeguard in (true, false)
+            result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                f, grad!, lmo, x0; safeguard=safeguard, line_search=FrankWolfe.FixedStep(1.0),
+            )
+            @test result.status == FrankWolfe.STATUS_SUBOPTIMAL
+            @test result.x == x0
+        end
     end
 
     @testset "FW-gap safeguard for an interior in-face step" begin
