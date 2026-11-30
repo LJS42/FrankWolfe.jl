@@ -477,6 +477,19 @@ end
     end
 end
 
+struct CountingSecant <: FrankWolfe.LineSearchMethod
+    secant::FrankWolfe.Secant
+    calls::Vector{Int}
+end
+
+FrankWolfe.build_linesearch_workspace(ls::CountingSecant, x, g) =
+    FrankWolfe.build_linesearch_workspace(ls.secant, x, g)
+
+function FrankWolfe.perform_line_search(ls::CountingSecant, t, args...)
+    push!(ls.calls, t)
+    return FrankWolfe.perform_line_search(ls.secant, t, args...)
+end
+
 @testset "SC-DICG" begin
     lmo = FrankWolfe.ZeroOneHypercubeLMO()
 
@@ -555,6 +568,7 @@ end
             safeguard in (true, false)
 
             x0 = [0.4, 0.4]
+            line_search = CountingSecant(FrankWolfe.Secant(), Int[])
             directions = Vector{Float64}[]
             function callback(state, a, s)
                 if state.step_type != FrankWolfe.ST_LAST
@@ -568,6 +582,7 @@ end
                 lmo,
                 x0;
                 safeguard=safeguard,
+                line_search=line_search,
                 max_iteration=2,
                 memory_mode=memory_mode,
                 callback=callback,
@@ -576,6 +591,7 @@ end
             @test result.x ≈ target
             @test result.dual_gap <= 1e-7
             @test length(directions) == 2
+            @test line_search.calls == [1, 2]
             @test dot(directions[2], weights .* directions[1]) ≈ 0 atol = 1e-12
             @test x0 == [0.4, 0.4]
         end
@@ -614,16 +630,18 @@ end
         @test unguarded.dual_gap <= 1e-7
     end
 
-    @testset "Truncated base step uses the standard direction" begin
+    @testset "Truncated correction falls back to a truncated global step" begin
         target = [0.4, 1.2]
         weights = [1.0, 2.0]
         f(x) = sum(weights .* abs2.(x .- target)) / 2
         grad!(g, x) = g .= weights .* (x .- target)
+        line_search = CountingSecant(FrankWolfe.Secant(), Int[])
         result = secant_conjugate_decomposition_invariant_conditional_gradient(
-            f, grad!, lmo, [0.2, 0.2]; safeguard=false, max_iteration=2,
+            f, grad!, lmo, [0.2, 0.2]; safeguard=false, max_iteration=2, line_search,
         )
         # The corrected direction would instead hit the bound at [0.8, 1.0].
         @test result.x ≈ [13 / 15, 1.0]
+        @test line_search.calls == [1, 2, 2]
     end
 
     @testset "Reject a truncated correction to an interior base step" begin
@@ -679,6 +697,84 @@ end
         )
         @test result.status == FrankWolfe.STATUS_OPTIMAL
         @test result.x ≈ target
+    end
+
+    @testset "Nonquadratic convex objectives on active faces" begin
+        # Both targets lie on proper faces. The objectives include a quartic term.
+        simplex = FrankWolfe.ProbabilitySimplexLMO(1.0)
+        birkhoff = FrankWolfe.BirkhoffPolytopeLMO()
+        cases = (
+            (simplex, [0.2, 0.3, 0.5], [0.0, 0.4, 0.6],
+             z -> all(v -> v >= -1e-12, z) && sum(z) ≈ 1),
+            (birkhoff, fill(1 / 3, 3, 3), [0.6 0.4 0.0; 0.0 0.6 0.4; 0.4 0.0 0.6],
+             z -> all(v -> v >= -1e-12, z) &&
+                  all(sum(z; dims=1) .≈ 1) && all(sum(z; dims=2) .≈ 1)),
+        )
+        for (oracle, x0, target, feasible) in cases
+            @testset "$(typeof(oracle))" begin
+                f(x) = sum(v -> v^2 / 2 + v^4 / 4, x - target)
+                grad!(g, x) = (@. g = (x - target) + (x - target)^3)
+                objectives = Float64[]
+                function callback(state, a, s)
+                    @test feasible(state.x)
+                    push!(objectives, f(state.x))
+                    return true
+                end
+                result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                    f, grad!, oracle, x0; callback, epsilon=1e-7,
+                )
+                @test result.status == FrankWolfe.STATUS_OPTIMAL
+                @test result.dual_gap <= 1e-7
+                @test feasible(result.x)
+                @test result.primal <= 1e-12
+                @test result.primal <= last(objectives) + 1e-12
+                @test all(v -> v <= 1e-12, diff(objectives))
+            end
+        end
+    end
+
+    @testset "Reject a correction with weak normalized descent before line search" begin
+        x0 = [0.5, 0.5]
+        H = [1.001 -0.9; -0.9 0.811]
+        b = [-0.003, -0.001]
+        f(x) = dot(x - x0, H * (x - x0)) / 2 + dot(b, x - x0)
+        grad!(g, x) = (g .= H * (x - x0) + b)
+        line_search = CountingSecant(FrankWolfe.Secant(), Int[])
+        function callback(state, a, s)
+            if state.t == 2 && state.step_type != FrankWolfe.ST_LAST
+                d = a - s
+                u = state.x - x0
+                y = H * u
+                corrected = d - (dot(d, y) / dot(u, y)) * u
+                @test 0 < dot(state.gradient, corrected) / norm(corrected) <
+                      dot(state.gradient, d) / (2 * norm(d))
+                @test FrankWolfe.dicg_maximum_step(lmo, corrected, state.x) > 0
+                @test state.d == d
+            end
+            return true
+        end
+        result = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f, grad!, lmo, x0; callback, line_search, max_iteration=2,
+        )
+        @test result.status == FrankWolfe.STATUS_MAXITER
+        @test line_search.calls == [1, 2]
+    end
+
+    @testset "Rank-deficient convex quadratic" begin
+        # The third coordinate is free at the optimum.
+        weights = [1.0, 3.0, 0.0]
+        target = [0.6, 0.7, 0.0]
+        f(x) = sum(weights .* abs2.(x .- target)) / 2
+        grad!(g, x) = (@. g = weights * (x - target))
+        for free_coordinate in (0.25, 0.75)
+            result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                f, grad!, lmo, [0.4, 0.4, free_coordinate],
+            )
+            @test result.status == FrankWolfe.STATUS_OPTIMAL
+            @test result.dual_gap <= 1e-7
+            @test result.x[1:2] ≈ target[1:2]
+            @test 0 <= result.x[3] <= 1
+        end
     end
 end
 

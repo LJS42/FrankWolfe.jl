@@ -623,32 +623,32 @@ Each iteration checks the global Frank–Wolfe gap. With `safeguard=true`, it
 tries a global pairwise step and falls back to an in-face pairwise or
 Frank–Wolfe step when needed.
 
-Both modes try the base step first. An interior pairwise step may receive a
-secant correction when the curvature is reliable. The corrected step must
-stay below the feasible bound and decrease the objective by at least as much
-as the base step. A truncated step clears the secant history.
+With reliable secant history, try correcting the global pairwise direction first.
+The corrected direction must retain at least half the descent slope per unit
+length of the global pairwise direction. A valid, nontruncated correction
+skips the base line search. A truncated step clears the secant history.
 
 ```text
 Start at x₀ with no secant history.
 Repeat:
     Compute the global FW vertex s and gap ⟨∇f(x), x - s⟩.
     Stop if the gap, time, or iteration limit is met.
-    Compute the in-face away vertex a and try d = a - s.
+    Compute the in-face away vertex a and set d = a - s.
+    If history is available and ⟨u, y⟩ is reliably positive:
+        Form d_sc = d - (⟨d, y⟩ / ⟨u, y⟩)u.
+        Try d_sc if its descent per unit length is at least half that of d.
+        If valid and interior, accept it and skip to the update.
+    Try the global pairwise direction d.
     If safeguarding and this step is invalid or truncated:
         Compute the in-face FW vertex w and try d = a - w.
         If invalid, or interior with ⟨∇f(x), d⟩ below the FW gap:
             Try the FW direction d = x - s with step bound 1.
     Stop if the selected step is invalid.
-    If history is available and the selected step is interior and pairwise:
-        If ⟨u, y⟩ is reliably positive, form d_sc = d - (⟨d, y⟩ / ⟨u, y⟩)u.
-        Try d_sc if it is finite and descending.
-        Accept the correction if valid, interior, and no worse in objective.
     Update x, then clear history on truncation or store the changes u and y
     in the iterate and gradient, respectively.
 
 To try a direction, get its feasible step bound (use 1 for a FW trial)
-and run the line search. A step at the bound is truncated if it reaches
-the oracle's feasible limit.
+and run the line search. Mark a step at the search bound as truncated.
 ```
 
 Returns `(x, v, primal, dual_gap, status, traj_data)`. If the selected direction
@@ -746,9 +746,8 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         end
         point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
         value = f(point)
-        # A FW step uses a unit cap. Check the oracle bound before clearing the history.
-        truncated = gamma ≈ gamma_max &&
-                    (!fw_step || gamma ≈ dicg_maximum_step(lmo, direction, x))
+        # A full FW step reaches the global vertex and clears the secant history.
+        truncated = gamma ≈ gamma_max
         return (
             gamma=gamma,
             primal=value,
@@ -779,41 +778,45 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         a = compute_inface_extreme_point(lmo, NegatingArray(gradient), x; lazy=false)
         d = muladd_memory_mode(memory_mode, d, a, s)
         mode = :global
-        step = trial_step(d, workspace)
-
-        if safeguard && (step.truncated || step.invalid)
-            w = compute_inface_extreme_point(lmo, gradient, x; lazy=false)
-            d = muladd_memory_mode(memory_mode, d, a, w)
-            mode = :inface
-            step = trial_step(d, workspace)
-
-            if step.invalid || (!step.truncated && dot(gradient, d) < gap)
-                d = muladd_memory_mode(memory_mode, d, x, s)
-                mode = :fw
-                step = trial_step(d, workspace; fw_step=true)
-            end
-        end
-
-        if step.invalid
-            status = STATUS_SUBOPTIMAL
-            break
-        end
-
-        if has_history && !step.truncated && mode !== :fw
+        step = nothing
+        if has_history
             curvature = dot(u, y)
-            # Reject a positive dot product that is too small relative to
-            # the vectors that produced it.
+            # Guard the secant coefficient against a nearly zero denominator.
             curvature_threshold = sqrt(eps(float(one(curvature)))) * norm(u) * norm(y)
             if isfinite(curvature) && curvature > curvature_threshold
                 beta = dot(d, y) / curvature
                 @memory_mode(memory_mode, d_sc = d - beta * u)
-                if all(isfinite, d_sc) && dot(gradient, d_sc) > 0
+                # Compare descent per unit length so rescaling cannot affect acceptance.
+                slope_sc = dot(gradient, d_sc)
+                if isfinite(slope_sc) && slope_sc > 0 &&
+                   slope_sc / norm(d_sc) >= (dot(gradient, d) / norm(d)) / 2
                     corrected = trial_step(d_sc, correction_workspace)
-                    if !corrected.invalid && !corrected.truncated && corrected.primal <= step.primal
+                    if !corrected.invalid && !corrected.truncated
                         d, d_sc = d_sc, d
                         step = corrected
                     end
                 end
+            end
+        end
+
+        if step === nothing
+            step = trial_step(d, workspace)
+            if safeguard && (step.truncated || step.invalid)
+                w = compute_inface_extreme_point(lmo, gradient, x; lazy=false)
+                d = muladd_memory_mode(memory_mode, d, a, w)
+                mode = :inface
+                step = trial_step(d, workspace)
+
+                if step.invalid || (!step.truncated && dot(gradient, d) < gap)
+                    d = muladd_memory_mode(memory_mode, d, x, s)
+                    mode = :fw
+                    step = trial_step(d, workspace; fw_step=true)
+                end
+            end
+
+            if step.invalid
+                status = STATUS_SUBOPTIMAL
+                break
             end
         end
 
