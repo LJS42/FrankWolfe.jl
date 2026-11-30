@@ -95,8 +95,9 @@ end
             v_fw = FrankWolfe.compute_extreme_point(hypersimplex, rand_direction)
             v_face = FrankWolfe.compute_inface_extreme_point(hypersimplex, rand_direction, x_int)
             @test v_fw == v_face
-            # maximum step is one for x in the relint
-            @test FrankWolfe.dicg_maximum_step(hypersimplex, x_int - v_face, x_int) ≈ 1
+            d = x_int - v_face
+            bound = FrankWolfe.dicg_maximum_step(hypersimplex, d, x_int)
+            @test bound ≈ (iszero(d) ? Inf : 1)
         end
         if K < n # otherwise setting index to zero is invalid
             # set one index to zero and renormalize to project back onto hypersimplex
@@ -108,16 +109,19 @@ end
             # test that vertex has correct coordinate fixed
             @test v[2] ≈ 0
             @test v2[2] ≈ 0
-            # both directions are in-face FW, maximal step is 1
-            @test FrankWolfe.dicg_maximum_step(hypersimplex, x_int2 - v, x_int2) ≈ 1
-            @test FrankWolfe.dicg_maximum_step(hypersimplex, x_int2 - v2, x_int2) ≈ 1
+            # A nonzero in-face FW direction reaches the boundary at its vertex.
+            for vertex in (v, v2)
+                d = x_int2 - vertex
+                bound = FrankWolfe.dicg_maximum_step(hypersimplex, d, x_int2)
+                @test bound ≈ (iszero(d) ? Inf : 1)
+            end
             # away step stays in polytope
             gamma_max = FrankWolfe.dicg_maximum_step(hypersimplex, v - x_int2, x_int2)
-            x_away = x_int2 - gamma_max * (v - x_int2)
+            x_away = iszero(v - x_int2) ? x_int2 : x_int2 - gamma_max * (v - x_int2)
             @test sum(x_away) ≈ hypersimplex.K * hypersimplex.radius
             @test all(-10eps() .<= x_away .<= hypersimplex.radius + 10eps())
             gamma_max2 = FrankWolfe.dicg_maximum_step(hypersimplex, v - x_int, x_int)
-            x_away2 = x_int - gamma_max2 * (v - x_int)
+            x_away2 = iszero(v - x_int) ? x_int : x_int - gamma_max2 * (v - x_int)
             @test sum(x_away2) ≈ hypersimplex.K * hypersimplex.radius
             @test all(-10eps() .<= x_away2 .<= hypersimplex.radius + 10eps())
             # if direction crosses an active face, maximal step is zero
@@ -141,12 +145,9 @@ end
             # if both vertices are on the simplex face
             if sum(v_fw) >= unit_hypersimplex.K * unit_hypersimplex.radius
                 @test v_fw == v_face
-                # maximum step is one for x in the relint of simplex face
-                @test FrankWolfe.dicg_maximum_step(
-                    unit_hypersimplex,
-                    x_on_simplex_face - v_face,
-                    x_on_simplex_face,
-                ) ≈ 1
+                d = x_on_simplex_face - v_face
+                bound = FrankWolfe.dicg_maximum_step(unit_hypersimplex, d, x_on_simplex_face)
+                @test bound ≈ (iszero(d) ? Inf : 1)
                 # maximum step is zero for a direction moving from zero to any point on the face, since we are already on the face
                 @test abs(
                     FrankWolfe.dicg_maximum_step(unit_hypersimplex, -v_face, x_on_simplex_face),
@@ -180,12 +181,15 @@ end
             # test that vertex has correct coordinate fixed
             @test v[2] ≈ 0
             @test v2[2] ≈ 0
-            # both directions are in-face FW, maximal step is 1
-            @test FrankWolfe.dicg_maximum_step(unit_hypersimplex, x2 - v, x2) ≈ 1
-            @test FrankWolfe.dicg_maximum_step(unit_hypersimplex, x2 - v2, x2) ≈ 1
+            # A nonzero in-face FW direction reaches the boundary at its vertex.
+            for vertex in (v, v2)
+                d = x2 - vertex
+                bound = FrankWolfe.dicg_maximum_step(unit_hypersimplex, d, x2)
+                @test bound ≈ (iszero(d) ? Inf : 1)
+            end
             # away step stays in polytope
             gamma_max = FrankWolfe.dicg_maximum_step(unit_hypersimplex, v - x2, x2)
-            x_away = x2 - gamma_max * (v - x2)
+            x_away = iszero(v - x2) ? x2 : x2 - gamma_max * (v - x2)
             @test sum(x_away) <= unit_hypersimplex.K * unit_hypersimplex.radius + 50eps()
             @test all(-10eps() .<= x_away .<= unit_hypersimplex.radius + 10eps())
         end

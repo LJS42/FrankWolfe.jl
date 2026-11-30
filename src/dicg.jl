@@ -24,8 +24,30 @@ compute_inface_extreme_point(lmo, direction, x; lazy, kwargs...)
 
 Given `x` the current iterate and `direction` the negative of the direction towards which the iterate will move,
 determine a maximum step size `gamma_max`, such that `x - gamma_max * direction` is in the polytope.
+The direction must preserve any affine equality constraints. The bound can
+exceed one and reflects the oracle's numerical boundary checks. A zero direction
+returns `Inf` because every finite step leaves the iterate unchanged.
 """
-dicg_maximum_step(lmo, direction, x)
+function dicg_maximum_step end
+
+# Keep the original line-search caps in DICG and BDICG for the built-in
+# oracles that previously imposed them.
+_dicg_linesearch_bound(lmo, direction, x) = dicg_maximum_step(lmo, direction, x)
+
+function _dicg_linesearch_bound(
+    lmo::Union{BirkhoffPolytopeLMO,ZeroOneHypercubeLMO,UnitSimplexLMO,
+               ProbabilitySimplexLMO,UnitHyperSimplexLMO,HyperSimplexLMO},
+    direction,
+    x,
+)
+    bound = dicg_maximum_step(lmo, direction, x)
+    return min(one(bound), bound)
+end
+
+function _dicg_linesearch_bound(lmo::MathOptLMO, direction, x)
+    bound = dicg_maximum_step(lmo, direction, x)
+    return bound == Inf ? one(bound) : bound
+end
 
 """
     decomposition_invariant_conditional_gradient(f, grad!, lmo, x0; kwargs...)
@@ -207,7 +229,7 @@ function decomposition_invariant_conditional_gradient(
         if step_type == ST_DUALSTEP
             gamma = zero(gamma)
         else
-            gamma_max = dicg_maximum_step(lmo, d, x)
+            gamma_max = _dicg_linesearch_bound(lmo, d, x)
             gamma = perform_line_search(
                 line_search,
                 t,
@@ -481,7 +503,7 @@ function blended_decomposition_invariant_conditional_gradient(
             if inface_gap >= phi_value / sparsity_control
                 step_type = ST_PAIRWISE
                 d = muladd_memory_mode(memory_mode, d, a, v)
-                gamma_max = dicg_maximum_step(lmo, d, x)
+                gamma_max = _dicg_linesearch_bound(lmo, d, x)
             else # global FW step
                 step_type = ST_REGULAR
                 d = muladd_memory_mode(memory_mode, d, x, v)
@@ -494,7 +516,7 @@ function blended_decomposition_invariant_conditional_gradient(
             if step_type == ST_REGULAR
                 gamma_max = one(phi_value)
             else
-                gamma_max = dicg_maximum_step(lmo, d, x)
+                gamma_max = _dicg_linesearch_bound(lmo, d, x)
             end
             gamma = perform_line_search(
                 line_search,
@@ -592,8 +614,11 @@ end
     secant_conjugate_decomposition_invariant_conditional_gradient(f, grad!, lmo, x0; safeguard=true, kwargs...)
 
 Run Secant-Conjugate Decomposition-Invariant Conditional Gradient (SC-DICG)
-from the feasible point `x0`. The LMO
-must support the [decomposition-invariant interface](@ref is_decomposition_invariant_oracle).
+from the feasible point `x0`. The LMO must support the
+[decomposition-invariant interface](@ref is_decomposition_invariant_oracle),
+including `dicg_maximum_step(lmo, direction, x)`.
+The oracle must handle secant-corrected directions that preserve the polytope's
+affine equalities. Use a matrix iterate with `BirkhoffPolytopeLMO`.
 Each iteration checks the global Frank–Wolfe gap. With `safeguard=true`, it
 tries a global pairwise step and falls back to an in-face pairwise or
 Frank–Wolfe step when needed.
@@ -603,6 +628,29 @@ secant correction when the curvature is reliable. The corrected step must
 stay below the feasible bound and decrease the objective by at least as much
 as the base step. A truncated step clears the secant history.
 
+```text
+Start at x₀ with no secant history.
+Repeat:
+    Compute the global FW vertex s and gap ⟨∇f(x), x - s⟩.
+    Stop if the gap, time, or iteration limit is met.
+    Compute the in-face away vertex a and try d = a - s.
+    If safeguarding and this step is invalid or truncated:
+        Compute the in-face FW vertex w and try d = a - w.
+        If invalid, or interior with ⟨∇f(x), d⟩ below the FW gap:
+            Try the FW direction d = x - s with step bound 1.
+    Stop if the selected step is invalid.
+    If history is available and the selected step is interior and pairwise:
+        If ⟨u, y⟩ is reliably positive, form d_sc = d - (⟨d, y⟩ / ⟨u, y⟩)u.
+        Try d_sc if it is finite and descending.
+        Accept the correction if valid, interior, and no worse in objective.
+    Update x, then clear history on truncation or store the changes u and y
+    in the iterate and gradient, respectively.
+
+To try a direction, get its feasible step bound (use 1 for a FW trial)
+and run the line search. A step at the bound is truncated if it reaches
+the oracle's feasible limit.
+```
+
 Returns `(x, v, primal, dual_gap, status, traj_data)`. If the selected direction
 cannot produce a valid nonzero step, returns the current iterate with
 `STATUS_SUBOPTIMAL`.
@@ -611,8 +659,7 @@ $COMMON_ARGS
 
 Use `epsilon` for the gap tolerance, `max_iteration` for the step limit, and
 `timeout` for the time limit in seconds. Both modes default to `Secant()`.
-Pass `line_search=nothing` to bisect the directional derivative for a smooth
-convex objective. The optional `linesearch_workspace` is used for base steps.
+The optional `linesearch_workspace` is used for base steps.
 Corrections use a separate workspace. Set `trajectory=true` to record into `traj_data`.
 A `callback(state, a, s)` can stop the algorithm before an update by returning
 `false`. The optional `gradient` provides storage for the current gradient.
@@ -623,7 +670,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     lmo,
     x0;
     safeguard::Bool=true,
-    line_search::Union{Nothing,LineSearchMethod}=Secant(),
+    line_search::LineSearchMethod=Secant(),
     epsilon=1e-7,
     max_iteration=10000,
     timeout=Inf,
@@ -654,86 +701,54 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     # negative of the search direction. u stores the actual displacement.
     d = similar(x)
     d_sc = similar(x)
-    scaled_direction = similar(x)
     u = similar(x)
     y = similar(gradient)
     has_history = false
 
     workspace = linesearch_workspace
-    if line_search !== nothing && workspace === nothing
+    if workspace === nothing
         workspace = build_linesearch_workspace(line_search, x, gradient)
     end
+    # Secant reuses its last trial step size, so keep the two histories separate.
     correction_workspace =
-        line_search === nothing ? nothing : build_linesearch_workspace(line_search, x, gradient)
+        build_linesearch_workspace(line_search, x, gradient)
     primal = f(x)
     t = 0
     time_start = time_ns()
 
-    function bisect_step(direction, gamma_max)
-        left, right = zero(gamma_max), gamma_max
-        if dot(gradient, direction) <= 0
-            return left
-        end
-        point = muladd_memory_mode(memory_mode, x_trial, x, right, direction)
-        grad!(gradient_next, point)
-        if dot(gradient_next, direction) >= 0
-            return right
-        end
-
-        # The derivative along x - gamma * direction has opposite sign
-        # to the dot product below. Maintain a bracket around its zero.
-        for _ in 1:(precision(float(gamma_max)) + 8)
-            gamma = left + (right - left) / 2
-            if gamma == left || gamma == right
-                break
-            end
-            point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
-            grad!(gradient_next, point)
-            slope = dot(gradient_next, direction)
-            if iszero(slope)
-                return gamma
-            elseif slope > 0
-                left = gamma
-            else
-                right = gamma
-            end
-        end
-        return left + (right - left) / 2
-    end
-
-    feasible_bound(direction) =
-        _uncapped_dicg_maximum_step(lmo, direction, x, scaled_direction, memory_mode)
-
+    # Evaluate a candidate search direction without updating the current iterate.
+    # Compute the maximum feasible step size, perform line search, and return
+    # the step size, trial objective value, and flags indicating whether
+    # the step is truncated or invalid.
     function trial_step(direction, workspace; fw_step=false)
         if !all(isfinite, direction) || all(iszero, direction)
             return (gamma=zero(eltype(x)), primal=primal, truncated=false, invalid=true)
         end
-        gamma_max = fw_step ? one(eltype(x)) : feasible_bound(direction)
+        gamma_max = fw_step ? one(eltype(x)) :
+            dicg_maximum_step(lmo, direction, x)
         if !(isfinite(gamma_max) && gamma_max > 0)
             return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
         end
-        gamma = if line_search === nothing
-            bisect_step(direction, gamma_max)
-        else
-            perform_line_search(
-                line_search,
-                t + 1,
-                f,
-                grad!,
-                gradient,
-                x,
-                direction,
-                gamma_max,
-                workspace,
-                memory_mode,
-            )
-        end
+        gamma = perform_line_search(
+            line_search,
+            t + 1,
+            f,
+            grad!,
+            gradient,
+            x,
+            direction,
+            gamma_max,
+            workspace,
+            memory_mode,
+        )
         if !(isfinite(gamma) && 0 < gamma <= gamma_max)
             return (gamma=gamma, primal=primal, truncated=false, invalid=true)
         end
         point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
         value = f(point)
-        truncated = gamma ≈ gamma_max && (!fw_step || gamma ≈ feasible_bound(direction))
+        # A FW step uses a unit cap. Check the oracle bound before clearing the history.
+        truncated = gamma ≈ gamma_max &&
+                    (!fw_step || gamma ≈ dicg_maximum_step(lmo, direction, x))
         return (
             gamma=gamma,
             primal=value,
@@ -862,50 +877,6 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         callback(state, nothing, s)
     end
     return (x=x, v=s, primal=primal, dual_gap=gap, status=status, traj_data=traj_data)
-end
-
-function _uncapped_dicg_maximum_step(
-    ::Union{BirkhoffPolytopeLMO,ZeroOneHypercubeLMO},
-    direction,
-    x,
-    scaled_direction,
-    memory_mode,
-)
-    T = float(promote_type(eltype(x), eltype(direction)))
-    bound = T(Inf)
-    for idx in eachindex(x, direction)
-        di = direction[idx]
-        if di > 0
-            bound = min(bound, x[idx] / di)
-        elseif di < 0
-            bound = min(bound, (one(T) - x[idx]) / -di)
-        end
-    end
-    return max(zero(T), bound)
-end
-
-function _uncapped_dicg_maximum_step(lmo, direction, x, scaled_direction, memory_mode)
-    bound = dicg_maximum_step(lmo, direction, x)
-    if bound != 1 || all(iszero, direction)
-        return bound
-    end
-
-    # Some DICG oracles cap the bound at one. Scale the ray until the
-    # boundary is visible within that cap, then undo the scaling.
-    scale = one(float(bound))
-    while bound == 1
-        next_scale = 2 * scale
-        if !isfinite(next_scale)
-            break
-        end
-        @memory_mode(memory_mode, scaled_direction = next_scale * direction)
-        if !all(isfinite, scaled_direction)
-            break
-        end
-        bound = dicg_maximum_step(lmo, scaled_direction, x)
-        scale = next_scale
-    end
-    return bound * scale
 end
 
 """

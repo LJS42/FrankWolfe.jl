@@ -70,3 +70,6 @@ function compute_inface_extreme_point(lmo::TrackingLMO, direction, x; lazy, kwar
 end
 
 dicg_maximum_step(lmo::TrackingLMO, direction, x) = dicg_maximum_step(lmo.lmo, direction, x)
+
+_dicg_linesearch_bound(lmo::TrackingLMO, direction, x) =
+    _dicg_linesearch_bound(lmo.lmo, direction, x)

@@ -250,7 +250,7 @@ function dicg_maximum_step(lmo::MathOptLMO{OT}, direction, x; tol=1e-6) where {O
             return 0.0
         end
     else
-        return 1.0
+        return Inf
     end
 end
 

@@ -108,7 +108,7 @@ function compute_inface_extreme_point(lmo::UnitSimplexLMO{T}, direction, x; kwar
 end
 
 function dicg_maximum_step(lmo::UnitSimplexLMO{T}, direction, x) where {T}
-    gamma_max = one(promote_type(T, eltype(direction)))
+    gamma_max = convert(float(promote_type(T, eltype(direction))), Inf)
     # first check the simplex x_i = 0 faces
     @inbounds for idx in eachindex(x)
         di = direction[idx]
@@ -116,19 +116,15 @@ function dicg_maximum_step(lmo::UnitSimplexLMO{T}, direction, x) where {T}
             gamma_max = min(gamma_max, x[idx] / di)
         end
     end
-    # then the sum(x) <= radius face
-    if sum(direction) < 0
-        gamma_max = min(gamma_max, -(lmo.right_side - sum(x)) / sum(direction))
-    end
-    return gamma_max
+    return _unit_simplex_sum_step(lmo, direction, x, gamma_max)
 end
 
 function dicg_maximum_step(
-    ::UnitSimplexLMO{T},
+    lmo::UnitSimplexLMO{T},
     direction::SparseArrays.AbstractSparseVector,
     x,
 ) where {T}
-    gamma_max = one(promote_type(T, eltype(direction)))
+    gamma_max = convert(float(promote_type(T, eltype(direction))), Inf)
     dinds = SparseArrays.nonzeroinds(direction)
     dvals = SparseArrays.nonzeros(direction)
     @inbounds for idx in 1:SparseArrays.nnz(direction)
@@ -136,6 +132,14 @@ function dicg_maximum_step(
         if di > 0
             gamma_max = min(gamma_max, x[dinds[idx]] / di)
         end
+    end
+    return _unit_simplex_sum_step(lmo, direction, x, gamma_max)
+end
+
+function _unit_simplex_sum_step(lmo, direction, x, gamma_max)
+    dsum = sum(direction)
+    if dsum < 0
+        return min(gamma_max, -(lmo.right_side - sum(x)) / dsum)
     end
     return gamma_max
 end
@@ -225,7 +229,7 @@ function compute_inface_extreme_point(
 end
 
 function dicg_maximum_step(::ProbabilitySimplexLMO{T}, direction, x) where {T}
-    gamma_max = one(promote_type(T, eltype(direction)))
+    gamma_max = convert(float(promote_type(T, eltype(direction))), Inf)
     @inbounds for idx in eachindex(x)
         di = direction[idx]
         if di > 0
@@ -295,7 +299,7 @@ is_decomposition_invariant_oracle(::UnitHyperSimplexLMO) = true
 
 function dicg_maximum_step(lmo::UnitHyperSimplexLMO, direction, x)
     T = promote_type(eltype(x), eltype(direction))
-    gamma_max = one(T)
+    gamma_max = convert(float(T), Inf)
     xsum = zero(T)
     dsum = zero(T)
     for idx in eachindex(x)
@@ -431,7 +435,7 @@ end
 
 function dicg_maximum_step(lmo::HyperSimplexLMO, direction, x)
     T = promote_type(eltype(x), eltype(direction))
-    gamma_max = one(T)
+    gamma_max = convert(float(T), Inf)
     for idx in eachindex(x)
         if direction[idx] != 0.0
             # iterate already on the boundary

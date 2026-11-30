@@ -202,7 +202,7 @@ end
 # Find the maximum step size γ such that `x - γ d` remains in the feasible set.
 function dicg_maximum_step(::BirkhoffPolytopeLMO, direction::AbstractMatrix, x)
     T = promote_type(eltype(x), eltype(direction))
-    gamma_max = one(T)
+    gamma_max = convert(float(T), Inf)
     for idx in eachindex(x)
         if direction[idx] != 0.0
             # iterate already on the boundary
@@ -429,7 +429,7 @@ end
 # Find the maximum step size γ such that `x - γ d` remains in the feasible set.
 function dicg_maximum_step(::ZeroOneHypercubeLMO, direction, x)
     T = promote_type(eltype(x), eltype(direction))
-    gamma_max = one(T)
+    gamma_max = convert(float(T), Inf)
     for idx in eachindex(x)
         if direction[idx] != 0.0
             # iterate already on the boundary

@@ -480,17 +480,70 @@ end
 @testset "SC-DICG" begin
     lmo = FrankWolfe.ZeroOneHypercubeLMO()
 
-    @testset "True feasible bound" begin
-        x = [0.5, 0.5]
-        d = [0.1, 0.2]
-        @test FrankWolfe.dicg_maximum_step(lmo, d, x) == 1
-        @test FrankWolfe._uncapped_dicg_maximum_step(
-            lmo, d, x, similar(d), FrankWolfe.InplaceEmphasis(),
-        ) ≈ 2.5
+    @testset "Geometric step bounds" begin
+        # Unequal nonzero magnitudes rule out scaled differences of 0–1 vertices.
+        x = [0.25, 0.25, 0.5]
+        d = [0.25, 0.25, -0.5]
+        birkhoff_x = [0.25 0.25 0.5; 0.25 0.25 0.5; 0.5 0.5 0.0]
+        birkhoff_d = [0.25 0.25 -0.5; -0.25 -0.25 0.5; 0.0 0.0 0.0]
+        cube_moi = FrankWolfe.convert_mathopt(lmo, GLPK.Optimizer(); dimension=3)
+        in_box(z) = all(v -> -1e-12 <= v <= 1 + 1e-12, z)
+        in_simplex(z) = in_box(z) && sum(z) <= 1 + 1e-12
+        in_probability_simplex(z) = in_box(z) && sum(z) ≈ 1
+        in_birkhoff(z) = in_box(z) && all(sum(z; dims=1) .≈ 1) && all(sum(z; dims=2) .≈ 1)
+
+        cases = (
+            (lmo, x, d, in_box),
+            (FrankWolfe.TrackingLMO(lmo), x, d, in_box),
+            (cube_moi, x, d, in_box),
+            (FrankWolfe.UnitSimplexLMO(1.0), x, d, in_simplex),
+            (FrankWolfe.UnitSimplexLMO(1.0), x, sparse(d), in_simplex),
+            (FrankWolfe.ProbabilitySimplexLMO(1.0), x, d, in_probability_simplex),
+            (FrankWolfe.UnitHyperSimplexLMO(1, 1.0), x, d, in_simplex),
+            (FrankWolfe.HyperSimplexLMO(1, 1.0), x, d, in_probability_simplex),
+            (FrankWolfe.BirkhoffPolytopeLMO(), birkhoff_x, birkhoff_d, in_birkhoff),
+        )
+        for (oracle, point, direction, feasible) in cases
+            @testset "$(typeof(oracle)), $(typeof(direction))" begin
+                for expected in (0.5, 1.0, 2.0)
+                    ray = direction / expected
+                    bound = FrankWolfe.dicg_maximum_step(oracle, ray, point)
+                    @test bound ≈ expected
+                    @test feasible(point - bound * ray)
+                    @test !feasible(point - 1.01 * bound * ray)
+                    algorithm_bound = FrankWolfe._dicg_linesearch_bound(oracle, ray, point)
+                    @test algorithm_bound ≈ (oracle === cube_moi ? expected : min(1.0, expected))
+                end
+                boundary = point - direction
+                @test iszero(FrankWolfe.dicg_maximum_step(oracle, direction, boundary))
+                @test feasible(boundary)
+                # The zero ray leaves the point feasible for every finite step.
+                @test FrankWolfe.dicg_maximum_step(oracle, zero(direction), point) == Inf
+                @test FrankWolfe._dicg_linesearch_bound(oracle, zero(direction), point) == 1
+            end
+        end
+
+        # A sparse direction can hit the sum constraint before any coordinate bound.
+        simplex = FrankWolfe.UnitSimplexLMO(1.0)
+        ray = sparse([-1.0, 0.0])
+        point = [0.25, 0.25]
+        @test FrankWolfe.dicg_maximum_step(simplex, ray, point) == 0.5
+
+        # MOI still ignores slopes within its configured tolerance.
+        small_ray = [1e-7, 0.0, 0.0]
+        @test FrankWolfe._dicg_linesearch_bound(cube_moi, small_ray, x) == 1
+        @test FrankWolfe.dicg_maximum_step(cube_moi, small_ray, x) == Inf
+        @test FrankWolfe.dicg_maximum_step(
+            cube_moi, small_ray, x; tol=1e-8,
+        ) ≈ 2.5e6
+
+        # Reusing the cube oracle applies its approximate upper-face check.
         near_boundary = [1 - 1e-10, 0.5]
-        @test FrankWolfe._uncapped_dicg_maximum_step(
-            lmo, [-1.0, 0.0], near_boundary, similar(d), FrankWolfe.InplaceEmphasis(),
-        ) == 1 - near_boundary[1]
+        @test iszero(FrankWolfe.dicg_maximum_step(lmo, [-1.0, 0.0], near_boundary))
+        @test iszero(FrankWolfe.dicg_maximum_step(
+            FrankWolfe.BirkhoffPolytopeLMO(), [-0.5 0.5; 0.5 -0.5],
+            [1 - 1e-10 1e-10; 1e-10 1 - 1e-10],
+        ))
     end
 
     @testset "Secant correction" begin
