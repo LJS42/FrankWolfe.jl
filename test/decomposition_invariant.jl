@@ -597,6 +597,75 @@ end
         end
     end
 
+    @testset "Two-history secant correction" begin
+        # A nonsymmetric system with differently scaled columns.
+        coefficients = FrankWolfe._sc2_coefficients(4e-20, 1e20, 2e-20, 3e20, 9.0, 7.0)
+        @test coefficients !== nothing
+        beta1, beta2 = coefficients
+        @test 4e-20 * beta1 + 1e20 * beta2 ≈ 9.0
+        @test 2e-20 * beta1 + 3e20 * beta2 ≈ 7.0
+        @test FrankWolfe._sc2_coefficients(1e-20, 1e20, 1e-20, (1 + 1e-12) * 1e20, 1.0, 2.0) ===
+              nothing
+        @test FrankWolfe._sc2_coefficients(1.0, 0.0, 0.0, 1.0, Inf, 2.0) === nothing
+
+        weights = [1.0, 3.0, 7.0]
+        target = [0.64, 0.47, 0.68]
+        x0 = fill(0.4, 3)
+        f(x) = sum(weights .* abs2.(x .- target)) / 2
+        grad!(g, x) = (@. g = weights * (x - target))
+
+        @test_throws ArgumentError secant_conjugate_decomposition_invariant_conditional_gradient(
+            f,
+            grad!,
+            lmo,
+            x0;
+            memory=3,
+        )
+        for memory_mode in (FrankWolfe.InplaceEmphasis(), FrankWolfe.OutplaceEmphasis())
+            stats = FrankWolfe.SCDICGStats()
+            gradients = Vector{Float64}[]
+            function callback(state, args...)
+                if state.step_type != FrankWolfe.ST_LAST
+                    push!(gradients, copy(state.gradient))
+                    if state.t == 3
+                        @test abs(dot(state.d, gradients[3] - gradients[2])) <= 1e-12
+                        @test abs(dot(state.d, gradients[2] - gradients[1])) <= 1e-12
+                    end
+                end
+                return true
+            end
+            result = secant_conjugate_decomposition_invariant_conditional_gradient(
+                f,
+                grad!,
+                lmo,
+                x0;
+                memory=2,
+                memory_mode,
+                stats,
+                callback,
+                epsilon=1e-10,
+                max_iteration=3,
+            )
+            @test result.status == FrankWolfe.STATUS_OPTIMAL
+            @test result.x ≈ target
+            @test stats.iterations == 3
+            @test stats.single_corrections == 1
+            @test stats.double_corrections == 1
+            @test stats.truncated_steps == 0
+            @test stats.lmo_calls == 2 * stats.iterations + 1
+        end
+
+        solve(; kwargs...) = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f,
+            grad!,
+            lmo,
+            x0;
+            max_iteration=3,
+            kwargs...,
+        )
+        @test solve() == solve(memory=1)
+    end
+
     @testset "In-face drop followed by a pairwise step" begin
         target = [0.2, 1.5]
         f(x) = sum(abs2, x - target) / 2
@@ -613,6 +682,19 @@ end
         @test result.status == FrankWolfe.STATUS_OPTIMAL
         @test result.x ≈ [0.2, 1.0]
         @test types == [FrankWolfe.ST_DROP, FrankWolfe.ST_PAIRWISE, FrankWolfe.ST_LAST]
+
+        stats = FrankWolfe.SCDICGStats()
+        result_two = secant_conjugate_decomposition_invariant_conditional_gradient(
+            f,
+            grad!,
+            lmo,
+            [0.0, 0.5];
+            memory=2,
+            stats,
+        )
+        @test result_two == result
+        @test stats.truncated_steps == 1
+        @test stats.single_corrections == stats.double_corrections == 0
 
         result = secant_conjugate_decomposition_invariant_conditional_gradient(
             f, grad!, lmo, [0, 0]; line_search=FrankWolfe.FixedStep(0.0),

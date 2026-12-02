@@ -611,7 +611,134 @@ function blended_decomposition_invariant_conditional_gradient(
 end
 
 """
-    secant_conjugate_decomposition_invariant_conditional_gradient(f, grad!, lmo, x0; safeguard=true, kwargs...)
+    SCDICGStats()
+
+Counters for accepted SC-DICG steps and oracle calls. A supplied instance
+accumulates counts across solves.
+"""
+Base.@kwdef mutable struct SCDICGStats
+    iterations::Int = 0
+    single_corrections::Int = 0
+    double_corrections::Int = 0
+    truncated_steps::Int = 0
+    lmo_calls::Int = 0
+end
+
+function _sc2_coefficients(a, b, c, e, p, q)
+    if !(isfinite(a) && isfinite(b) && isfinite(c) && isfinite(e) && isfinite(p) && isfinite(q))
+        return nothing
+    end
+    scale1 = max(abs(a), abs(c))
+    scale2 = max(abs(b), abs(e))
+    if iszero(scale1) || iszero(scale2)
+        return nothing
+    end
+    a, c = a / scale1, c / scale1
+    b, e = b / scale2, e / scale2
+    determinant = a * e - b * c
+    if abs(determinant) <= sqrt(eps(float(one(determinant))))
+        return nothing
+    end
+    beta1 = ((e * p - b * q) / determinant) / scale1
+    beta2 = ((a * q - c * p) / determinant) / scale2
+    return isfinite(beta1) && isfinite(beta2) ? (beta1, beta2) : nothing
+end
+
+function _sc_valid_curvature(curvature, u, y)
+    threshold = sqrt(eps(float(one(curvature)))) * norm(u) * norm(y)
+    return isfinite(curvature) && curvature > threshold
+end
+
+# Evaluate a candidate search direction without updating the current iterate.
+# Compute the maximum feasible step size, perform line search, and return
+# the step size, trial objective value, and flags indicating whether
+# the step is truncated or invalid.
+function _sc_trial_step(
+    problem,
+    direction,
+    workspace,
+    x,
+    x_trial,
+    gradient,
+    primal,
+    t;
+    fw_step=false,
+)
+    (; f, grad!, lmo, line_search, memory_mode) = problem
+    if !all(isfinite, direction) || all(iszero, direction)
+        return (gamma=zero(eltype(x)), primal=primal, truncated=false, invalid=true)
+    end
+    gamma_max = fw_step ? one(eltype(x)) : dicg_maximum_step(lmo, direction, x)
+    if !(isfinite(gamma_max) && gamma_max > 0)
+        return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
+    end
+    gamma = perform_line_search(
+        line_search,
+        t + 1,
+        f,
+        grad!,
+        gradient,
+        x,
+        direction,
+        gamma_max,
+        workspace,
+        memory_mode,
+    )
+    if !(isfinite(gamma) && 0 < gamma <= gamma_max)
+        return (gamma=gamma, primal=primal, truncated=false, invalid=true)
+    end
+    point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
+    value = f(point)
+    # A full FW step reaches the global vertex and clears the secant history.
+    truncated = gamma ≈ gamma_max
+    return (
+        gamma=gamma,
+        primal=value,
+        truncated=truncated,
+        invalid=!isfinite(value) || value > primal || point == x,
+    )
+end
+
+function _sc_correction_step(
+    problem,
+    direction,
+    base,
+    workspace,
+    x,
+    x_trial,
+    gradient,
+    primal,
+    t;
+    check_finite=false,
+)
+    # Compare descent per unit length so rescaling cannot affect acceptance.
+    slope = dot(gradient, direction)
+    if isfinite(slope) && slope > 0
+        direction_norm = norm(direction)
+        base_norm = norm(base)
+        base_slope = dot(gradient, base)
+        normalized = slope / direction_norm
+        threshold = (base_slope / base_norm) / 2
+        if !(normalized >= threshold) || (
+            check_finite && !(
+                isfinite(direction_norm) &&
+                isfinite(base_norm) &&
+                isfinite(normalized) &&
+                isfinite(threshold)
+            )
+        )
+            return nothing
+        end
+        trial = _sc_trial_step(problem, direction, workspace, x, x_trial, gradient, primal, t)
+        if !trial.invalid && !trial.truncated
+            return trial
+        end
+    end
+    return nothing
+end
+
+"""
+    secant_conjugate_decomposition_invariant_conditional_gradient(f, grad!, lmo, x0; memory=1, safeguard=true, kwargs...)
 
 Run Secant-Conjugate Decomposition-Invariant Conditional Gradient (SC-DICG)
 from the feasible point `x0`. The LMO must support the
@@ -627,6 +754,8 @@ With reliable secant history, try correcting the global pairwise direction first
 The corrected direction must retain at least half the descent slope per unit
 length of the global pairwise direction. A valid, nontruncated correction
 skips the base line search. A truncated step clears the secant history.
+With `memory=2`, first try a direction conjugate to the two most recent
+gradient differences, then fall back to the newest pair if necessary.
 
 ```text
 Start at x₀ with no secant history.
@@ -634,8 +763,8 @@ Repeat:
     Compute the global FW vertex s and gap ⟨∇f(x), x - s⟩.
     Stop if the gap, time, or iteration limit is met.
     Compute the in-face away vertex a and set d = a - s.
-    If history is available and ⟨u, y⟩ is reliably positive:
-        Form d_sc = d - (⟨d, y⟩ / ⟨u, y⟩)u.
+    For each available history length, longest first:
+        Form d_sc by subtracting the history displacements to enforce conjugacy.
         Try d_sc if its descent per unit length is at least half that of d.
         If valid and interior, accept it and skip to the update.
     Try the global pairwise direction d.
@@ -663,12 +792,14 @@ The optional `linesearch_workspace` is used for base steps.
 Corrections use a separate workspace. Set `trajectory=true` to record into `traj_data`.
 A `callback(state, a, s)` can stop the algorithm before an update by returning
 `false`. The optional `gradient` provides storage for the current gradient.
+Pass `stats=FrankWolfe.SCDICGStats()` to count accepted steps and all LMO calls.
 """
 function secant_conjugate_decomposition_invariant_conditional_gradient(
     f,
     grad!,
     lmo,
     x0;
+    memory::Integer=1,
     safeguard::Bool=true,
     line_search::LineSearchMethod=Secant(),
     epsilon=1e-7,
@@ -680,7 +811,11 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     trajectory=false,
     traj_data=[],
     linesearch_workspace=nothing,
+    stats::Union{Nothing,SCDICGStats}=nothing,
 )
+    if memory != 1 && memory != 2
+        throw(ArgumentError("memory must be 1 or 2"))
+    end
     if !is_decomposition_invariant_oracle(lmo)
         throw(ArgumentError("The LMO must support the decomposition-invariant interface"))
     end
@@ -703,61 +838,26 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     d_sc = similar(x)
     u = similar(x)
     y = similar(gradient)
-    has_history = false
+    u_old = memory == 2 ? similar(u) : u
+    y_old = memory == 2 ? similar(y) : y
+    history = 0
+    curvature = cross_new = cross_old = curvature_old = zero(promote_type(eltype(u), eltype(y)))
+    valid_curvature = valid_old_curvature = false
 
     workspace = linesearch_workspace
     if workspace === nothing
         workspace = build_linesearch_workspace(line_search, x, gradient)
     end
     # Secant reuses its last trial step size, so keep the two histories separate.
-    correction_workspace =
-        build_linesearch_workspace(line_search, x, gradient)
+    correction_workspace = build_linesearch_workspace(line_search, x, gradient)
+    problem = (; f, grad!, lmo, line_search, memory_mode)
     primal = f(x)
     t = 0
     time_start = time_ns()
 
-    # Evaluate a candidate search direction without updating the current iterate.
-    # Compute the maximum feasible step size, perform line search, and return
-    # the step size, trial objective value, and flags indicating whether
-    # the step is truncated or invalid.
-    function trial_step(direction, workspace; fw_step=false)
-        if !all(isfinite, direction) || all(iszero, direction)
-            return (gamma=zero(eltype(x)), primal=primal, truncated=false, invalid=true)
-        end
-        gamma_max = fw_step ? one(eltype(x)) :
-            dicg_maximum_step(lmo, direction, x)
-        if !(isfinite(gamma_max) && gamma_max > 0)
-            return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
-        end
-        gamma = perform_line_search(
-            line_search,
-            t + 1,
-            f,
-            grad!,
-            gradient,
-            x,
-            direction,
-            gamma_max,
-            workspace,
-            memory_mode,
-        )
-        if !(isfinite(gamma) && 0 < gamma <= gamma_max)
-            return (gamma=gamma, primal=primal, truncated=false, invalid=true)
-        end
-        point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
-        value = f(point)
-        # A full FW step reaches the global vertex and clears the secant history.
-        truncated = gamma ≈ gamma_max
-        return (
-            gamma=gamma,
-            primal=value,
-            truncated=truncated,
-            invalid=!isfinite(value) || value > primal || point == x,
-        )
-    end
-
     local s, gap, status
     while true
+        stats === nothing || (stats.lmo_calls += 1)
         s = compute_extreme_point(lmo, gradient)
         d = muladd_memory_mode(memory_mode, d, x, s)
         gap = dot(gradient, d)
@@ -775,42 +875,84 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
             break
         end
 
+        stats === nothing || (stats.lmo_calls += 1)
         a = compute_inface_extreme_point(lmo, NegatingArray(gradient), x; lazy=false)
         d = muladd_memory_mode(memory_mode, d, a, s)
         mode = :global
         step = nothing
-        if has_history
-            curvature = dot(u, y)
-            # Guard the secant coefficient against a nearly zero denominator.
-            curvature_threshold = sqrt(eps(float(one(curvature)))) * norm(u) * norm(y)
-            if isfinite(curvature) && curvature > curvature_threshold
-                beta = dot(d, y) / curvature
-                @memory_mode(memory_mode, d_sc = d - beta * u)
-                # Compare descent per unit length so rescaling cannot affect acceptance.
-                slope_sc = dot(gradient, d_sc)
-                if isfinite(slope_sc) && slope_sc > 0 &&
-                   slope_sc / norm(d_sc) >= (dot(gradient, d) / norm(d)) / 2
-                    corrected = trial_step(d_sc, correction_workspace)
-                    if !corrected.invalid && !corrected.truncated
-                        d, d_sc = d_sc, d
-                        step = corrected
+        correction = 0
+        if history > 0 && valid_curvature
+            p = dot(d, y)
+            if history == 2 && valid_old_curvature
+                q = dot(d, y_old)
+                coefficients =
+                    _sc2_coefficients(curvature, cross_new, cross_old, curvature_old, p, q)
+                if coefficients !== nothing
+                    beta1, beta2 = coefficients
+                    @memory_mode(memory_mode, d_sc = d - beta1 * u - beta2 * u_old)
+                    step = _sc_correction_step(
+                        problem,
+                        d_sc,
+                        d,
+                        correction_workspace,
+                        x,
+                        x_trial,
+                        gradient,
+                        primal,
+                        t;
+                        check_finite=true,
+                    )
+                    if step !== nothing
+                        correction = 2
                     end
                 end
+            end
+            if step === nothing
+                beta = p / curvature
+                @memory_mode(memory_mode, d_sc = d - beta * u)
+                step = _sc_correction_step(
+                    problem,
+                    d_sc,
+                    d,
+                    correction_workspace,
+                    x,
+                    x_trial,
+                    gradient,
+                    primal,
+                    t,
+                )
+                if step !== nothing
+                    correction = 1
+                end
+            end
+            if step !== nothing
+                d, d_sc = d_sc, d
             end
         end
 
         if step === nothing
-            step = trial_step(d, workspace)
+            step = _sc_trial_step(problem, d, workspace, x, x_trial, gradient, primal, t)
             if safeguard && (step.truncated || step.invalid)
+                stats === nothing || (stats.lmo_calls += 1)
                 w = compute_inface_extreme_point(lmo, gradient, x; lazy=false)
                 d = muladd_memory_mode(memory_mode, d, a, w)
                 mode = :inface
-                step = trial_step(d, workspace)
+                step = _sc_trial_step(problem, d, workspace, x, x_trial, gradient, primal, t)
 
                 if step.invalid || (!step.truncated && dot(gradient, d) < gap)
                     d = muladd_memory_mode(memory_mode, d, x, s)
                     mode = :fw
-                    step = trial_step(d, workspace; fw_step=true)
+                    step = _sc_trial_step(
+                        problem,
+                        d,
+                        workspace,
+                        x,
+                        x_trial,
+                        gradient,
+                        primal,
+                        t;
+                        fw_step=true,
+                    )
                 end
             end
 
@@ -847,10 +989,32 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
 
         x_next = muladd_memory_mode(memory_mode, x_trial, x, step.gamma, d)
         grad!(gradient_next, x_next)
-        has_history = !step.truncated
-        if has_history
+        if stats !== nothing
+            stats.iterations += 1
+            stats.single_corrections += correction == 1
+            stats.double_corrections += correction == 2
+            stats.truncated_steps += step.truncated
+        end
+        if step.truncated
+            history = 0
+            curvature = cross_new = cross_old = curvature_old = zero(curvature)
+            valid_curvature = valid_old_curvature = false
+        else
+            if memory == 2 && history > 0
+                u, u_old = u_old, u
+                y, y_old = y_old, y
+                curvature_old = curvature
+                valid_old_curvature = valid_curvature
+            end
             u = muladd_memory_mode(memory_mode, u, x_next, x)
             y = muladd_memory_mode(memory_mode, y, gradient_next, gradient)
+            curvature = dot(u, y)
+            valid_curvature = _sc_valid_curvature(curvature, u, y)
+            if memory == 2 && history > 0
+                cross_new = dot(y, u_old)
+                cross_old = dot(y_old, u)
+            end
+            history = min(history + 1, memory)
         end
         old_x = x
         x = x_next
