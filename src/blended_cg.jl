@@ -3,7 +3,7 @@
     blended_conditional_gradient(f, grad!, lmo, x0; kwargs...)
 
 Entry point for the Blended Conditional Gradient algorithm.
-See Braun, Gábor, et al. "Blended conditonal gradients" ICML 2019.
+See Braun, Gábor, et al. "Blended conditional gradients" ICML 2019.
 The method works on an active set like [`FrankWolfe.away_frank_wolfe`](@ref),
 performing gradient descent over the convex hull of active vertices,
 removing vertices when their weight drops to 0 and adding new vertices
@@ -20,10 +20,11 @@ function blended_conditional_gradient(
     grad!,
     lmo,
     x0;
-    line_search::LineSearchMethod=Secant(),
-    line_search_inner::LineSearchMethod=Secant(),
     hessian=nothing,
     epsilon=1e-7,
+    line_search::LineSearchMethod=Secant(tol=epsilon / 10),
+    # the tolerance of the inner line search is also the threshold below which simplex descent stops
+    line_search_inner::LineSearchMethod=Secant(tol=min(epsilon / 10, 1e-8)),
     max_iteration=10000,
     print_iter=1000,
     trajectory=false,
@@ -85,10 +86,11 @@ function blended_conditional_gradient(
     grad!,
     lmo,
     active_set::AbstractActiveSet{AT,R};
-    line_search::LineSearchMethod=Secant(),
-    line_search_inner::LineSearchMethod=Secant(),
     hessian=nothing,
     epsilon=1e-7,
+    line_search::LineSearchMethod=Secant(tol=epsilon / 10),
+    # the tolerance of the inner line search is also the threshold below which simplex descent stops
+    line_search_inner::LineSearchMethod=Secant(tol=min(epsilon / 10, 1e-8)),
     max_iteration=10000,
     print_iter=1000,
     trajectory=false,
@@ -466,9 +468,9 @@ end
 """
     minimize_over_convex_hull!
 
-Given a function f with gradient grad! and an active set
-active_set this function will minimize the function over
-the convex hull of the active set until the strong-wolfe
+Given a function `f` with gradient `grad!` and an active set
+`active_set`, this function will minimize the function over
+the convex hull of the active set until the strong-Wolfe
 gap over the active set is below tolerance.
 
 It will either directly minimize over the convex hull using
@@ -611,8 +613,8 @@ end
 """
     build_reduced_problem(atoms::AbstractVector{<:AbstractVector}, hessian, weights, gradient, tolerance)
 
-Given an active set formed by vectors , a (constant)
-Hessian and a gradient constructs a quadratic problem
+Given an active set formed by vectors, a (constant)
+Hessian and a gradient, constructs a quadratic problem
 over the unit probability simplex that is equivalent to
 minimizing the original function over the convex hull of the
 active set. If λ are the barycentric coordinates of dimension

@@ -14,7 +14,7 @@ import MathOptInterface as MOI
 # solvers
 import GLPK
 import HiGHS
-import Hypatia
+import Clarabel
 import SCS
 using JuMP
 
@@ -201,10 +201,11 @@ end
     # All available costs are positive. The active sum constraint still requires
     # one free coordinate in addition to the coordinate at the upper bound.
     direction = [9.0, 2.0, 1.0, -10.0]
-    x = [3.0, 1.0, 2.0, 0.0]
-    @test FrankWolfe.compute_inface_extreme_point(unit_lmo, direction, x) == [3.0, 0.0, 3.0, 0.0]
-    @test FrankWolfe.compute_inface_extreme_point(unit_lmo, direction, [3.0, 1.0, 1.0, 0.0]) ==
-          [3.0, 0.0, 0.0, 0.0]
+    # x1 saturates the knapsack constraint while x2 has slack
+    x1 = [3.0, 1.0, 2.0, 0.0]
+    x2 = [3.0, 1.0, 1.0, 0.0]
+    @test FrankWolfe.compute_inface_extreme_point(unit_lmo, direction, x1) == [3.0, 0.0, 3.0, 0.0]
+    @test FrankWolfe.compute_inface_extreme_point(unit_lmo, direction, x2) == [3.0, 0.0, 0.0, 0.0]
 
     lmo = FrankWolfe.HyperSimplexLMO(2, 3.0)
     x = [3.0, 1e-9, 3.0 - 1e-9, 0.0]
@@ -476,7 +477,7 @@ end
         end
     end
     @testset "Nuclear norm" for n in (5, 10)
-        o = Hypatia.Optimizer()
+        o = Clarabel.Optimizer()
         MOI.set(o, MOI.Silent(), true)
         inner_optimizer = MOI.Utilities.CachingOptimizer(
             MOI.Utilities.UniversalFallback(MOI.Utilities.Model{Float64}()),
@@ -804,7 +805,7 @@ end
     d = randn(rng, n)
     v = FrankWolfe.compute_extreme_point(lmo, d)
     @test dot(v - center, A, v - center) ≈ radius atol = 1e-10
-    m = Model(Hypatia.Optimizer)
+    m = Model(Clarabel.Optimizer)
     @variable(m, x[1:n])
     @constraint(m, dot(x - center, A, x - center) ≤ radius)
     @objective(m, Min, dot(x, d))
@@ -988,7 +989,7 @@ end
                 V = FrankWolfe.compute_extreme_point(lmo, direction)
                 v = FrankWolfe.compute_extreme_point(lmo, vec(direction))
                 @test vec(V) ≈ v
-                o = Hypatia.Optimizer()
+                o = Clarabel.Optimizer()
                 MOI.set(o, MOI.Silent(), true)
                 optimizer = MOI.Bridges.full_bridge_optimizer(
                     MOI.Utilities.CachingOptimizer(

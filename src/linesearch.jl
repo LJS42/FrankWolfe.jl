@@ -35,13 +35,14 @@ build_linesearch_workspace(::LineSearchMethod, x, gradient) = nothing
 """
 Computes step size: `l/(l + t)` at iteration `t`, given `l > 0`.
 
-Using `l > 2` leads to faster convergence rates than l = 2 over strongly and some uniformly convex set.
-> Accelerated Affine-Invariant Convergence Rates of the Frank-Wolfe Algorithm with Open-Loop Step-Sizes, Wirth, Peña, Pokutta (2023), https://arxiv.org/abs/2310.04096 
-See also the paper that introduced the study of open-loop step-sizes with l > 2:
+Using `l > 2` leads to faster convergence rates than `l = 2` over strongly and some uniformly convex sets.
+> Accelerated Affine-Invariant Convergence Rates of the Frank-Wolfe Algorithm with Open-Loop Step-Sizes, Wirth, Peña, Pokutta (2023), https://arxiv.org/abs/2310.04096
+
+See also the paper that introduced the study of open-loop step-sizes with `l > 2`:
 > Acceleration of Frank-Wolfe Algorithms with Open-Loop Step-Sizes, Wirth, Kerdreux, Pokutta, (2023), https://arxiv.org/abs/2205.12838
 
-Fixing l = -1, results in the step size gamma_t = (2 + log(t+1)) / (t + 2 + log(t+1))
-# S. Pokutta "The Frank-Wolfe algorith: a short introduction" (2023), https://arxiv.org/abs/2311.05313
+Fixing `l = -1` results in the step size `gamma_t = (2 + log(t+1)) / (t + 2 + log(t+1))`
+> S. Pokutta "The Frank-Wolfe algorithm: a short introduction" (2023), https://arxiv.org/abs/2311.05313
 """
 struct Agnostic{T<:Real} <: LineSearchMethod
     l::Int
@@ -89,9 +90,10 @@ Base.print(io::IO, ls::Agnostic) = print(io, "Agnostic($(ls.l))")
 """
 Computes step size: `g(t)/(t + g(t))` at iteration `t`, given `g: R_{>= 0} -> R_{>= 0}`.
 
-Defaults to the best open-loop step-size gamma_t = (2 + log(t+1)) / (t + 2 + log(t+1))
-> S. Pokutta "The Frank-Wolfe algorith: a short introduction" (2023), https://arxiv.org/abs/2311.05313
-This step-size is as fast as the step-size gamma_t = 2 / (t + 2) up to polylogarithmic factors. Further, over strongly convex and some uniformly convex sets, it is faster than any traditional step-size gamma_t = l / (t + l) for any l in N.
+Defaults to the best open-loop step-size `gamma_t = (2 + log(t+1)) / (t + 2 + log(t+1))`
+> S. Pokutta "The Frank-Wolfe algorithm: a short introduction" (2023), https://arxiv.org/abs/2311.05313
+
+This step-size is as fast as the step-size `gamma_t = 2 / (t + 2)` up to polylogarithmic factors. Further, over strongly convex and some uniformly convex sets, it is faster than any traditional step-size `gamma_t = l / (t + l)` for any `l ∈ ℕ`.
 """
 struct GeneralizedAgnostic{T<:Real,F<:Function} <: LineSearchMethod
     g::F
@@ -210,7 +212,7 @@ Base.print(io::IO, ::FixedStep) = print(io, "FixedStep")
 
 Simple golden-ratio based line search.
 
-This is the previous numerically unstable version. Use `Goldenration` instead.
+This is the previous numerically unstable version. Use `Goldenratio` instead.
 [Golden Section Search](https://en.wikipedia.org/wiki/Golden-section_search),
 based on [Combettes, Pokutta (2020)](http://proceedings.mlr.press/v119/combettes20a/combettes20a.pdf)
 code and adapted.
@@ -465,24 +467,34 @@ end
 Base.print(io::IO, ::Backtracking) = print(io, "Backtracking")
 
 """
-    Secant(limit_num_steps, tol, domain_oracle)
+    Secant(; inner_ls=Adaptive(), safe=false, limit_num_steps=40, tol=1e-8, domain_oracle=nothing)
+    Secant(limit_num_steps, tol)
 
-Secant line search strategy, which iteratively refines the step size using the secant method.
-This method is geared towards problems with self-concordant functions (but might require extra structure) 
-and potentially faster than the backtracking line search.
+Secant line search strategy, which iteratively refines the step size using the secant method
+on the directional derivative `phi(gamma) = ⟨∇f(x - gamma * d), d⟩`.
+This method is geared towards problems with self-concordant functions (but might require extra structure)
+and is potentially faster than the backtracking line search.
 The order of convergence is superlinear with exponent 1.618 (Golden Ratio) but not quite quadratic.
 Convergence is not guaranteed in general.
 
+The secant iteration starts from the step size of the previous line search. It keeps a bracket
+around the root of `phi` and takes a bisection step whenever a secant step would leave it.
+It stops once `|phi(gamma)| ≤ tol` and returns `gamma_max` if `phi(gamma_max) ≥ 0`.
+If it stops without converging, after `limit_num_steps` steps or because rounding errors stall
+it, the fallback line search `inner_ls` is used if `safe == true`. Otherwise, the last iterate is
+returned.
 
 # Arguments
-- `inner_ls::LSM`: A fallback line search in case the last gamma in Secant does not satisfy the tolerance. Is only used if `safe==true`. (default `Backtracking`)
-- `safe::Bool`: Flag indicating whether the fallback line search should be used. If false, the best gamma from Secant is used. (default `true`)  
+- `inner_ls::LSM`: Fallback line search, used only if `safe == true` and the secant iteration does not converge. (default `Adaptive()`)
+- `safe::Bool`: Whether to use the fallback line search. If `false`, the last iterate of a secant iteration that does not converge is returned. (default `false`)
 - `limit_num_steps::Int`: Maximum number of iterations for the secant method. (default 40)
-- `tol::Float64`: Tolerance for convergence. (default 1e-8)
-- `domain_oracle::Function`, returns true if the argument x is in the domain of the objective function f.
+- `tol::Float64`: Absolute tolerance on `|phi(gamma)|`. For a Frank-Wolfe step, `phi(0)` is the
+  Frank-Wolfe gap, so `tol` should be smaller than the `epsilon` of the algorithm. (default 1e-8)
+- `domain_oracle`: `nothing` or a function that returns true if its argument is in the domain of `f`. (default `nothing`)
 
-# References
-- [Secant Method](https://en.wikipedia.org/wiki/Secant_method)
+# Reference
+> Hendrych, D., Pokutta, S., Besançon, M., and Martínez-Rubio, D. (2025). "Secant line search for Frank-Wolfe algorithms", Proceedings of the 42nd International Conference on Machine Learning.
+
 """
 struct Secant{F,LSM<:LineSearchMethod} <: LineSearchMethod
     inner_ls::LSM
@@ -493,7 +505,7 @@ struct Secant{F,LSM<:LineSearchMethod} <: LineSearchMethod
 end
 
 function Secant(limit_num_steps, tol)
-    return Secant(Adaptive(), false, limit_num_steps, tol, x -> true)
+    return Secant(Adaptive(), false, limit_num_steps, tol, nothing)
 end
 
 function Secant(;
@@ -501,7 +513,7 @@ function Secant(;
     safe=false,
     limit_num_steps=40,
     tol=1e-8,
-    domain_oracle=(x -> true),
+    domain_oracle=nothing,
 )
     return Secant(inner_ls, safe, limit_num_steps, tol, domain_oracle)
 end
@@ -520,7 +532,7 @@ end
 
 function perform_line_search(
     line_search::Secant,
-    _,
+    t,
     f,
     grad!,
     gradient,
@@ -530,78 +542,109 @@ function perform_line_search(
     workspace::SecantWorkspace,
     memory_mode,
 )
-    dot_gdir = dot(gradient, d)
-    gamma = min(workspace.last_gamma, gamma_max)  # Start from last gamma, but don't exceed gamma_max
-    storage, grad_storage = workspace.x, workspace.gradient
-    storage = muladd_memory_mode(memory_mode, storage, x, gamma, d)
-    while !line_search.domain_oracle(storage)
-        gamma_max /= 2
-        gamma = min(gamma, gamma_max)
-        storage = muladd_memory_mode(memory_mode, storage, x, gamma, d)
+    # Let phi(gamma) = < nabla f(x - gamma * d), d >.
+    # Then given the value of phi at two points, construct the linear interpolation of phi search for its root.
+    # The method then uses this root as one of the new two points and repeats until
+    # it visits a gamma with |phi(gamma)| < tol.
+    # We also add a bracketing approach to avoid certain failure cases.
+
+    # In our setting, phi(0) is known and positive. If phi(gamma_max) is also positive, the root
+    # lies outside the relevant interval [0, gamma_max] and we should return gamma_max.
+    x_base, gradient_base = x, gradient
+    phi_zero = dot(gradient, d)
+
+    if phi_zero == 0
+        # Could be a block of block-coordinate Frank-Wolfe that is already optimal (d = 0)
+        return zero(gamma_max)
     end
-    new_val = f(storage)
-    best_gamma = gamma
-    best_val = new_val
-    i = 1
-    gamma_prev = zero(best_gamma)
-    clamping = false
-    if dot_gdir <= line_search.tol
-        return zero(gamma)
+    if phi_zero < 0 || gamma_max == 0
+        @warn "Non-improving"
+        return zero(gamma_max)
     end
-    while abs(dot_gdir) > line_search.tol
-        if i > line_search.limit_num_steps
-            workspace.last_gamma = best_gamma  # Update last_gamma before returning
+
+    x, gradient = workspace.x, workspace.gradient
+
+    if line_search.domain_oracle !== nothing
+        x = muladd_memory_mode(memory_mode, x, x_base, gamma_max, d)
+        while !line_search.domain_oracle(x)
+            gamma_max /= 2
+            x = muladd_memory_mode(memory_mode, x, x_base, gamma_max, d)
+        end
+    end
+
+    # Bracket: a root lies somewhere between gamma_left and gamma_right
+    gamma_left = zero(gamma_max)
+    gamma_right = Inf
+
+    gamma_last, phi_last = zero(gamma_max), phi_zero
+
+    gamma = workspace.last_gamma == 0 ? gamma_max : min(workspace.last_gamma, gamma_max)
+    x = muladd_memory_mode(memory_mode, x, x_base, gamma, d)
+    grad!(gradient, x)
+    phi = dot(gradient, d)
+
+    if phi >= 0
+        gamma_left = gamma
+    else
+        gamma_right = gamma
+    end
+
+    if gamma_left == gamma_max
+        # Return the constrained minimizer in [0, gamma_max]
+        workspace.last_gamma = gamma_max
+        return gamma_max
+    end
+
+    for _ in 1:line_search.limit_num_steps
+        if gamma ≈ gamma_last || abs(phi) < line_search.tol
+            # stop because same step size or criterion reached
             break
         end
 
-        grad!(grad_storage, storage)
-        dot_gdir_new = dot(grad_storage, d)
-
-        if dot_gdir_new ≈ dot_gdir
-            clamping = true
-            workspace.last_gamma = best_gamma  # Update last_gamma before returning
-            break
+        gamma_secant = gamma - phi * (gamma - gamma_last) / (phi - phi_last)
+        gamma_last, phi_last = gamma, phi
+        if gamma_left < gamma_secant < gamma_right
+            # Cap is necessary, since gamma_right can be Inf
+            gamma = min(gamma_secant, gamma_max)
+        else
+            # Secant jumped outside the known bracket, fall back to bisection
+            gamma = gamma_right == Inf ? gamma_max : (gamma_left + gamma_right) / 2
         end
 
-        gamma_new = gamma - dot_gdir_new * (gamma - gamma_prev) / (dot_gdir_new - dot_gdir)
-        gamma_prev = gamma
-        gamma = clamp(gamma_new, 0, gamma_max) # Ensure gamma stays in [0, gamma_max]
+        x = muladd_memory_mode(memory_mode, x, x_base, gamma, d)
+        grad!(gradient, x)
+        phi = dot(gradient, d)
 
-        storage = muladd_memory_mode(memory_mode, storage, x, gamma, d)
-        new_val = f(storage)
-
-        if new_val < best_val
-            best_val = new_val
-            best_gamma = gamma
+        if phi >= 0
+            gamma_left = gamma
+        else
+            gamma_right = gamma
         end
 
-        dot_gdir = dot_gdir_new
-        i += 1
+        if gamma_left == gamma_max
+            # Return the constrained minimizer in [0, gamma_max]
+            workspace.last_gamma = gamma_max
+            return gamma_max
+        end
     end
 
-    if line_search.safe && !clamping && abs(dot_gdir) > line_search.tol
+    if line_search.safe && abs(phi) > line_search.tol
         gamma = perform_line_search(
             line_search.inner_ls,
-            0,
+            t,
             f,
             grad!,
-            gradient,
-            x,
+            gradient_base,
+            x_base,
             d,
             gamma_max,
             workspace.inner_ws,
             memory_mode,
         )
-
-        storage = muladd_memory_mode(memory_mode, storage, x, gamma, d)
-        new_val = f(storage)
-
-        if new_val <= best_val
-            best_gamma = gamma
-        end
     end
-    workspace.last_gamma = best_gamma  # Update last_gamma before returning
-    return best_gamma
+
+    workspace.last_gamma = gamma
+    return gamma
 end
 
 Base.print(io::IO, ::Secant) = print(io, "Secant")
@@ -613,7 +656,7 @@ Adaptive Step Size strategy from [Pedregosa, Negiar, Askari, Jaggi (2018)](https
 ```math
     f(x_t + \\gamma_t (x_t - v_t)) - f(x_t) \\leq - \\alpha \\gamma_t \\langle \\nabla f(x_t), x_t - v_t \\rangle + \\alpha^2  \\frac{\\gamma_t^2 \\|x_t - v_t\\|^2}{2} M ~.
 ```
-The parameter `alpha ∈ (0,1]` relaxes the original smoothness condition to mitigate issues with nummerical errors. Its default value is `0.5`.
+The parameter `alpha ∈ (0,1]` relaxes the original smoothness condition to mitigate issues with numerical errors. Its default value is `0.5`.
 The `Adaptive` struct keeps track of the Lipschitz constant estimate `L_est`.
 The keyword argument `relaxed_smoothness` allows testing with an alternative smoothness condition,
 ```math
@@ -799,7 +842,7 @@ end
 
 """
 Modified adaptive line search test from:
-> S. Pokutta "The Frank-Wolfe algorith: a short introduction" (2023), preprint, https://arxiv.org/abs/2311.05313
+> S. Pokutta "The Frank-Wolfe algorithm: a short introduction" (2023), preprint, https://arxiv.org/abs/2311.05313
 
 It replaces the original test implemented in the AdaptiveZerothOrder line search based on:
 > Pedregosa, F., Negiar, G., Askari, A., and Jaggi, M. (2020). "Linearly convergent Frank–Wolfe with backtracking line-search", Proceedings of AISTATS.
@@ -1085,17 +1128,16 @@ end
 
 """
     BlockAdaptive(blocks, eta, tau, L_est, L_max)
-    A line search method that adapts the step size for each block.
 
-    # Arguments
-    - `blocks::Vector{Int}`: The blocks to update.
-    - `eta::T`: The eta parameter for the line search.
-    - `tau::T`: The tau parameter for the line search.
-    - `L_est::T`: The estimated value of the Lipschitz constant.
-    - `L_max::T`: The maximum value of the Lipschitz constant.
+A line search method that adapts the step size for each block.
+
+# Arguments
+- `blocks::Vector{Int}`: The blocks to update.
+- `eta::T`: The eta parameter for the line search.
+- `tau::T`: The tau parameter for the line search.
+- `L_est::T`: The estimated value of the Lipschitz constant.
+- `L_max::T`: The maximum value of the Lipschitz constant.
 """
-
-
 mutable struct BlockAdaptive{T} <: FrankWolfe.LineSearchMethod
     blocks::Vector{Int}
     eta::T

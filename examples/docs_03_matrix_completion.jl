@@ -2,7 +2,7 @@
 
 # We present another example that is about matrix completion. The idea is, given a partially observed matrix ``Y\in\mathbb{R}^{m\times n}``, to find
 # ``X\in\mathbb{R}^{m\times n}`` to minimize the sum of squared errors from the observed entries while 'completing' the matrix ``Y``, i.e. filling the unobserved
-# entries to match ``Y`` as good as possible. A detailed explanation can be found in section 4.2 of
+# entries to match ``Y`` as well as possible. A detailed explanation can be found in section 4.2 of
 # [the paper](https://arxiv.org/pdf/2104.06675.pdf).
 # We will try to solve
 # ```math
@@ -119,6 +119,7 @@ function build_callback(trajectory_arr)
         return push!(trajectory_arr, (FrankWolfe.callback_state(state)..., test_loss(state.x)))
     end
 end
+nothing #hide
 
 # The smoothness constant is estimated:
 
@@ -161,7 +162,6 @@ for _ in 1:k
     push!(function_values, f_val)
     push!(function_test_values, test_loss(xgd))
     push!(timing_values, (time_ns() - time_start) / 1e9)
-    @info f_val
     grad!(gradient, xgd)
     xgd_new, vertex = project_nuclear_norm_ball(xgd - gradient / L_estimate, radius=norm_estimation)
     gamma = FrankWolfe.perform_line_search(
@@ -194,7 +194,7 @@ xfin, _, _, _, status, traj_data = FrankWolfe.frank_wolfe(
     memory_mode=FrankWolfe.InplaceEmphasis(),
     gradient=gradient,
     callback=callback,
-)
+);
 
 # We can check the final execution status
 status

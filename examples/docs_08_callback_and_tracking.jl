@@ -1,9 +1,9 @@
-# # Tracking, counters and custom callbacks for Frank Wolfe
+# # Tracking, counters and custom callbacks for Frank-Wolfe
 
 # In this example we will run the standard Frank-Wolfe algorithm while tracking the number of
 # calls to the different oracles, namely function, gradient evaluations, and LMO calls.
 # In order to track each of these metrics, a "Tracking" version of the Gradient, LMO and Function methods have to be supplied to
-# the frank_wolfe algorithm, which are wrapping a standard one.
+# the `frank_wolfe` algorithm, which are wrapping a standard one.
 
 using FrankWolfe
 using Test
@@ -40,7 +40,7 @@ tlmo_prob = FrankWolfe.TrackingLMO(lmo_prob)
 
 # The tracking LMO can be applied for all types of LMOs and even in a nested way, which can be useful to
 # track the number of calls to a lazified oracle.
-# We can now pass the tracking versions `tf`, `tgrad` and `tlmo_prob` to `frank_wolfe`
+# We can now pass the tracking versions `tf`, `tgrad!` and `tlmo_prob` to `frank_wolfe`
 # and display their call counts after the optimization process.
 
 x0 = FrankWolfe.compute_extreme_point(tlmo_prob, ones(5))
@@ -62,13 +62,13 @@ fw_results = FrankWolfe.frank_wolfe(
 # ## Adding a custom callback
 
 # A callback is a user-defined function called at every iteration
-# of the algorithm with the current state passed as a named tuple.
+# of the algorithm with the current state passed as a [`FrankWolfe.CallbackState`](@ref).
 #
 # We can implement our own callback, for example with:
 # - Extended trajectory logging, similar to the `trajectory = true` option
 # - Stop criterion after a certain number of calls to the primal objective function
 #
-# To reuse the same tracking functions, Let us first reset their counters:
+# To reuse the same tracking functions, let us first reset their counters:
 tf.counter = 0
 tgrad!.counter = 0
 tlmo_prob.counter = 0;
@@ -76,7 +76,7 @@ tlmo_prob.counter = 0;
 # The `storage` variable stores in the trajectory array the
 # number of calls to each oracle at each iteration.
 
-storage = []
+storage = [];
 
 # Now define our own trajectory logging function that extends
 # the five default logged elements `(iterations, primal, dual, dual_gap, time)` with ".counter" field arguments present in the tracking functions.
@@ -102,8 +102,9 @@ function push_tracking_state(state, storage)
     end
     return push!(storage, complete_tuple)
 end
+nothing #hide
 
-# In case we want to stop the frank_wolfe algorithm prematurely after a certain condition is met,
+# In case we want to stop the `frank_wolfe` algorithm prematurely after a certain condition is met,
 # we can return a boolean stop criterion `false`.
 # Here, we will implement a callback that terminates the algorithm if the primal objective function is evaluated more than 500 times.
 function make_callback(storage)
@@ -113,7 +114,7 @@ function make_callback(storage)
     end
 end
 
-callback = make_callback(storage)
+callback = make_callback(storage);
 
 # We can show the difference between this standard run and the
 # lazified conditional gradient algorithm which does not call the LMO at each iteration.

@@ -2,12 +2,12 @@
 #
 # This example shows the optimization of a difference-of-convex problem of the form:
 # ```math
-# min\limits_{x \in \mathcal{X}} \phi(x) = f(x) - g(x)
+# \min_{x \in \mathcal{X}} \phi(x) = f(x) - g(x)
 # ```
 # with $f$, $g$ convex functions with access to subgradients and $f$ smooth.
 #
 # The DCA-FW algorithm constructs local convex models of $\phi$ by linearizing $g$ and approximately optimizes them with FW.
-# It is a local method that converges to a stationary point
+# It is a local method that converges to a stationary point.
 
 using FrankWolfe
 using LinearAlgebra
@@ -48,7 +48,7 @@ function generate_problem_data(rng)
 end
 
 const rng = StableRNGs.StableRNG(1)
-const A, B, a, b, c, d = generate_problem_data(rng)
+const A, B, a, b, c, d = generate_problem_data(rng);
 
 # We can now define the two functions
 
@@ -121,7 +121,7 @@ res_dca = FrankWolfe.dca_fw(
     use_dca_early_stopping=true,
     grad_f_workspace=collect(x0),
     grad_g_workspace=collect(x0),
-)
+);
 
 FrankWolfe.dca_fw( # hide
     f, # hide
@@ -165,7 +165,7 @@ res_boost = FrankWolfe.dca_fw(
     use_dca_early_stopping=true,
     grad_f_workspace=collect(x0),
     grad_g_workspace=collect(x0),
-)
+);
 
 
 # ## Plotting the resulting trajectory

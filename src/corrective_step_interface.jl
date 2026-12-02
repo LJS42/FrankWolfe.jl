@@ -2,18 +2,29 @@
 abstract type CorrectiveStep end
 
 """
-    run_corrective_step(corrective_step, f, grad!, gradient, x, active_set, t, lmo, line_search, linesearch_workspace, primal, phi_value, tot_time, callback, renorm_interval) -> (x, phi_value, primal)
+    run_corrective_step(corrective_step::CS, f, grad!, gradient, x, v, dual_gap, active_set, t, lmo, line_search, linesearch_workspace, primal, phi_value, tot_time, callback, renorm_interval, memory_mode, epsilon, d) -> (x, v, phi_value, dual_gap, should_fw_step, should_continue)
 
-Corrective step method specific to the `CS` corrective_step type.
-The corrective step can perform whatever update over the current active set, the function should return the new iterate  a FW step should be run next with the boolean `should_fw_step` and compute a new dual gap estimate `phi_value`.
+Corrective step method specific to the `CS` `corrective_step` type, called in each iteration of
+[`corrective_frank_wolfe`](@ref) after [`prepare_corrective_step`](@ref).
+
+The corrective step can perform whatever update over the current active set, which it modifies in place.
+
+Returns a tuple `(x, v, phi_value, dual_gap, should_fw_step, should_continue)` with:
+- `x`: the iterate after the corrective step
+- `v`, `dual_gap`: the Frank-Wolfe vertex and gap at `x`, used for the Frank-Wolfe step if `should_fw_step` is `true`
+- `phi_value`: the updated dual gap estimate
+- `should_fw_step`: whether `corrective_frank_wolfe` should perform a Frank-Wolfe step towards `v`
+- `should_continue`: `false` if the callback interrupted the algorithm
 """
 function run_corrective_step end
 
 """
-    prepare_corrective_step(corrective_step::CS, f, grad!, gradient, active_set, t, lmo, primal, phi_value, tot_time) -> (should_compute_vertex, use_corrective)
+    prepare_corrective_step(corrective_step::CS, f, grad!, gradient, active_set, t, lmo, primal, phi_value) -> should_compute_vertex
 
-`should_compute_vertex` is a boolean flag deciding whether a new vertex should be computed.
-`use_corrective` is a function that takes the vertex (the vertex is a valid new vertex only if should_compute_vertex was true)
+Called in each iteration of [`corrective_frank_wolfe`](@ref) before [`run_corrective_step`](@ref).
+Returns a boolean deciding whether the Frank-Wolfe vertex `v` and the Frank-Wolfe gap should be
+computed with the LMO and passed to `run_corrective_step`.
+Lazy corrective steps return `false` and call the LMO themselves only when needed.
 """
 function prepare_corrective_step end
 
@@ -688,6 +699,10 @@ function run_corrective_step(
             v = compute_extreme_point(lmo, gradient)
             dual_gap = grad_dot_x - dot(gradient, v)
             phi_value = min(phi_value, dual_gap)
+            # x is epsilon-optimal, stop without moving away from it
+            if phi_value < max(epsilon, eps(epsilon))
+                return x, v, phi_value, dual_gap, should_fw_step, should_continue
+            end
         end
         d = muladd_memory_mode(memory_mode, d, a, v)
         fw_vertex = v
@@ -828,7 +843,7 @@ end
 _linesearch_tol(ls) = hasproperty(ls, :tol) ? ls.tol : 1e-8
 
 """
-    SimplexGradientDescentStep(lazy=false; lazy_tolerance=2.0, line_search_inner=Secant())
+    SimplexGradientDescentStep(lazy=false; lazy_tolerance=2.0, line_search_inner=nothing)
 
 One simplex gradient descent (SiGD) step over the active set, as in
 Braun et al., "Blended Conditional Gradients", Algorithm 2.
@@ -836,6 +851,11 @@ Braun et al., "Blended Conditional Gradients", Algorithm 2.
 If the local strong-Wolfe gap over the active set is large enough compared to
 `phi_value / lazy_tolerance`, a single SiGD step is taken. Otherwise a Frank-Wolfe
 step is requested from [`corrective_frank_wolfe`](@ref).
+
+`line_search_inner` is the line search of the SiGD step. If it is `nothing`, the step uses
+`Secant(tol=min(epsilon / 10, 1e-8))` with the `epsilon` of [`corrective_frank_wolfe`](@ref).
+The tolerance of `line_search_inner` is also the threshold on the descent direction below which
+a Frank-Wolfe step is taken instead.
 """
 mutable struct SimplexGradientDescentStep{T,LS} <: CorrectiveStep
     lazy::Bool
@@ -844,7 +864,7 @@ mutable struct SimplexGradientDescentStep{T,LS} <: CorrectiveStep
     linesearch_inner_workspace::Any
 end
 
-function SimplexGradientDescentStep(lazy=false; lazy_tolerance=2.0, line_search_inner=Secant())
+function SimplexGradientDescentStep(lazy=false; lazy_tolerance=2.0, line_search_inner=nothing)
     return SimplexGradientDescentStep(lazy, lazy_tolerance, line_search_inner, nothing)
 end
 
@@ -910,11 +930,15 @@ function run_corrective_step(
         return x, v, phi_value, dual_gap, should_fw_step, should_continue
     end
 
+    line_search_inner = corrective_step.line_search_inner
+    if line_search_inner === nothing
+        # its tolerance is also the threshold below which the step falls back to a FW step
+        line_search_inner = Secant(tol=min(epsilon / 10, 1e-8))
+    end
     if corrective_step.linesearch_inner_workspace === nothing
         corrective_step.linesearch_inner_workspace =
-            build_linesearch_workspace(corrective_step.line_search_inner, x, gradient)
+            build_linesearch_workspace(line_search_inner, x, gradient)
     end
-    line_search_inner = corrective_step.line_search_inner
     if line_search_inner isa Adaptive
         line_search_inner.L_est = Inf
     end

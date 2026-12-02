@@ -277,11 +277,11 @@ function compute_dual_solution(
 end
 
 """
-    UnitHyperSimplexLMO(radius)
+    UnitHyperSimplexLMO(K, radius)
 
 Represents the scaled unit hypersimplex of radius τ, the convex hull of vectors `v` such that:
-- v_i ∈ {0, τ}
-- ||v||_0 ≤ k
+- `v_i ∈ {0, τ}`
+- `||v||_0 ≤ K`
 
 Equivalently, this is the intersection of the K-sparse polytope and the nonnegative orthant.
 """
@@ -354,8 +354,8 @@ end
     HyperSimplexLMO(K, radius)
 
 Represents the scaled hypersimplex of radius τ, the convex hull of vectors `v` such that:
-- v_i ∈ {0, τ}
-- ||v||_0 = k
+- `v_i ∈ {0, τ}`
+- `||v||_0 = K`
 
 Equivalently, this is the convex hull of the vertices of the K-sparse polytope lying in the nonnegative orthant.
 """
@@ -411,7 +411,8 @@ function compute_inface_extreme_point(
     K_free == 0 && return v
 
     # On the cardinality face every vertex must have K nonzero entries.
-    fill_cardinality = lmo isa HyperSimplexLMO
+    # whether the knapsack constraint is saturated
+    fill_cardinality = true
     if lmo isa UnitHyperSimplexLMO
         mass = sum(x)
         budget = lmo.K * lmo.radius
@@ -427,6 +428,7 @@ function compute_inface_extreme_point(
         if 0 < x[idx] < lmo.radius
             v[idx] = lmo.radius
             K_free -= 1
+            # K elements fixed already
             K_free == 0 && break
         end
     end

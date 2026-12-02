@@ -15,7 +15,7 @@ end
 # includes plot_utils to the example file before running it
 function include_utils(content)
     return """
-    import FrankWolfe; include(joinpath(dirname(pathof(FrankWolfe)), "../examples/plot_utils.jl")) # hide
+    import FrankWolfe; include(joinpath(dirname(pathof(FrankWolfe)), "../examples/plot_utils.jl")); nothing # hide
     """ * content
 end
 
@@ -78,14 +78,20 @@ open(joinpath(generated_path, "index.md"), "w") do io
     )
     # Write the contents out below the meta block
     for line in eachline(joinpath(dirname(@__DIR__), "README.md"))
-        println(io, line)
+        # GitHub inline math $`...`$ is written as $...$ for Documenter
+        println(io, replace(line, r"\$`([^`]*)`\$" => s"$\1$"))
     end
 end
 
 makedocs(;
     modules=[FrankWolfe],
     sitename="FrankWolfe.jl",
-    format=Documenter.HTML(; prettyurls=get(ENV, "CI", nothing) == "true", collapselevel=1),
+    format=Documenter.HTML(;
+        prettyurls=get(ENV, "CI", nothing) == "true",
+        collapselevel=1,
+        # the algorithm reference page is slightly above the default warning threshold of 100 KiB
+        size_threshold_warn=150 * 2^10,
+    ),
     pages=[
         "Home" => "index.md",
         "How does it work?" => "basics.md",
@@ -97,4 +103,7 @@ makedocs(;
     warnonly=true,
 )
 
-deploydocs(; repo="github.com/ZIB-IOL/FrankWolfe.jl.git", push_preview=true, forcepush=true)
+# Workflows triggered by Dependabot get a read-only GITHUB_TOKEN and no DOCUMENTER_KEY,
+# so pushing a preview of their PRs would fail the docs build.
+push_preview = get(ENV, "GITHUB_ACTOR", "") != "dependabot[bot]"
+deploydocs(; repo="github.com/ZIB-IOL/FrankWolfe.jl.git", push_preview=push_preview, forcepush=true)
