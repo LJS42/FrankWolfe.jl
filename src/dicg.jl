@@ -652,6 +652,13 @@ function _sc_valid_curvature(curvature, u, y)
     return isfinite(curvature) && curvature > threshold
 end
 
+function _sc_diagnose(diagnostics, order, reason)
+    if diagnostics !== nothing && order > 0
+        diagnostics(order, reason)
+    end
+    return nothing
+end
+
 # Evaluate a candidate search direction without updating the current iterate.
 # Compute the maximum feasible step size, perform line search, and return
 # the step size, trial objective value, and flags indicating whether
@@ -666,13 +673,16 @@ function _sc_trial_step(
     primal,
     t;
     fw_step=false,
+    order=0,
 )
-    (; f, grad!, lmo, line_search, memory_mode) = problem
+    (; f, grad!, lmo, line_search, memory_mode, diagnostics) = problem
     if !all(isfinite, direction) || all(iszero, direction)
+        _sc_diagnose(diagnostics, order, :reject_direction)
         return (gamma=zero(eltype(x)), primal=primal, truncated=false, invalid=true)
     end
     gamma_max = fw_step ? one(eltype(x)) : dicg_maximum_step(lmo, direction, x)
     if !(isfinite(gamma_max) && gamma_max > 0)
+        _sc_diagnose(diagnostics, order, :reject_feasibility)
         return (gamma=zero(gamma_max), primal=primal, truncated=false, invalid=true)
     end
     gamma = perform_line_search(
@@ -688,18 +698,28 @@ function _sc_trial_step(
         memory_mode,
     )
     if !(isfinite(gamma) && 0 < gamma <= gamma_max)
+        _sc_diagnose(diagnostics, order, :reject_line_search)
         return (gamma=gamma, primal=primal, truncated=false, invalid=true)
     end
     point = muladd_memory_mode(memory_mode, x_trial, x, gamma, direction)
     value = f(point)
     # A full FW step reaches the global vertex and clears the secant history.
     truncated = gamma ≈ gamma_max
-    return (
-        gamma=gamma,
-        primal=value,
-        truncated=truncated,
-        invalid=!isfinite(value) || value > primal || point == x,
-    )
+    invalid_objective = !isfinite(value) || value > primal
+    unchanged = !invalid_objective && point == x
+    if diagnostics !== nothing && order > 0
+        reason = if invalid_objective
+            :reject_objective
+        elseif unchanged
+            :reject_unchanged
+        elseif truncated
+            :reject_truncation
+        else
+            :accept_sc
+        end
+        _sc_diagnose(diagnostics, order, reason)
+    end
+    return (gamma=gamma, primal=value, truncated=truncated, invalid=invalid_objective || unchanged)
 end
 
 function _sc_correction_step(
@@ -711,31 +731,44 @@ function _sc_correction_step(
     x_trial,
     gradient,
     primal,
-    t;
-    check_finite=false,
+    t,
+    order,
 )
     # Compare descent per unit length so rescaling cannot affect acceptance.
     slope = dot(gradient, direction)
     if isfinite(slope) && slope > 0
         direction_norm = norm(direction)
         base_norm = norm(base)
+        # A numerically unresolved correction can pass the normalized-slope
+        # test while nearly cancelling the base direction. Its displacement
+        # then stores roundoff as secant history, which later gets amplified.
+        if !isfinite(direction_norm) ||
+           !isfinite(base_norm) ||
+           direction_norm <= sqrt(eps(float(one(eltype(direction))))) * base_norm
+            _sc_diagnose(problem.diagnostics, order, :reject_unresolved_direction)
+            return nothing
+        end
         base_slope = dot(gradient, base)
         normalized = slope / direction_norm
         threshold = (base_slope / base_norm) / 2
         if !(normalized >= threshold) || (
-            check_finite && !(
+            order == 2 && !(
                 isfinite(direction_norm) &&
                 isfinite(base_norm) &&
                 isfinite(normalized) &&
                 isfinite(threshold)
             )
         )
+            _sc_diagnose(problem.diagnostics, order, :reject_descent)
             return nothing
         end
-        trial = _sc_trial_step(problem, direction, workspace, x, x_trial, gradient, primal, t)
+        trial =
+            _sc_trial_step(problem, direction, workspace, x, x_trial, gradient, primal, t; order)
         if !trial.invalid && !trial.truncated
             return trial
         end
+    else
+        _sc_diagnose(problem.diagnostics, order, :reject_descent)
     end
     return nothing
 end
@@ -796,6 +829,9 @@ Corrections use a separate workspace. Set `trajectory=true` to record into `traj
 A `callback(state, a, s)` can stop the algorithm before an update by returning
 `false`. The optional `gradient` provides storage for the current gradient.
 Pass `stats=FrankWolfe.SCDICGStats()` to count accepted steps and all LMO calls.
+An optional `diagnostics(order, reason)` callback records the outcome of each
+eligible correction order before the iteration callback. Missing history and
+invalid curvature are reported when they prevent a trial.
 """
 function secant_conjugate_decomposition_invariant_conditional_gradient(
     f,
@@ -815,6 +851,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     traj_data=[],
     linesearch_workspace=nothing,
     stats::Union{Nothing,SCDICGStats}=nothing,
+    diagnostics=nothing,
 )
     if memory != 1 && memory != 2
         throw(ArgumentError("memory must be 1 or 2"))
@@ -853,7 +890,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
     end
     # Secant reuses its last trial step size, so keep the two histories separate.
     correction_workspace = build_linesearch_workspace(line_search, x, gradient)
-    problem = (; f, grad!, lmo, line_search, memory_mode)
+    problem = (; f, grad!, lmo, line_search, memory_mode, diagnostics)
     primal = f(x)
     t = 0
     time_start = time_ns()
@@ -884,6 +921,20 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
         mode = :global
         step = nothing
         correction = 0
+        if diagnostics !== nothing
+            if memory == 2
+                if history < 2
+                    _sc_diagnose(diagnostics, 2, :reject_no_history)
+                elseif !(valid_curvature && valid_old_curvature)
+                    _sc_diagnose(diagnostics, 2, :reject_curvature)
+                end
+            end
+            if history == 0
+                _sc_diagnose(diagnostics, 1, :reject_no_history)
+            elseif !valid_curvature
+                _sc_diagnose(diagnostics, 1, :reject_curvature)
+            end
+        end
         if history > 0 && valid_curvature
             p = dot(d, y)
             if history == 2 && valid_old_curvature
@@ -902,12 +953,14 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
                         x_trial,
                         gradient,
                         primal,
-                        t;
-                        check_finite=true,
+                        t,
+                        2,
                     )
                     if step !== nothing
                         correction = 2
                     end
+                else
+                    _sc_diagnose(diagnostics, 2, :reject_singular)
                 end
             end
             if step === nothing
@@ -923,6 +976,7 @@ function secant_conjugate_decomposition_invariant_conditional_gradient(
                     gradient,
                     primal,
                     t,
+                    1,
                 )
                 if step !== nothing
                     correction = 1

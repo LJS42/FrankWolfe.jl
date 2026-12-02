@@ -598,6 +598,28 @@ end
         end
     end
 
+    @testset "Reject numerically unresolved secant corrections" begin
+        point = [0.25, 0.75]
+        gradient = [1.0, 0.0]
+        base = [1.0, -1.0]
+        direction = sqrt(eps(Float64)) / 2 .* base
+        problem = (; lmo, diagnostics=nothing)
+        workspace = FrankWolfe.build_linesearch_workspace(FrankWolfe.Secant(), point, gradient)
+        result = FrankWolfe._sc_correction_step(
+            problem,
+            direction,
+            base,
+            workspace,
+            point,
+            similar(point),
+            gradient,
+            0.0,
+            0,
+            1,
+        )
+        @test result === nothing
+    end
+
     @testset "Two-history secant correction" begin
         # A nonsymmetric system with differently scaled columns.
         coefficients = FrankWolfe._sc2_coefficients(4e-20, 1e20, 2e-20, 3e20, 9.0, 7.0)
